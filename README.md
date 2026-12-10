@@ -58,8 +58,7 @@ built.
 | Windows, x86-64 (`x86_64-pc-windows-gnu`) | `native/windows/libsqlite3.a` |
 | Linux, x86-64 (`x86_64-pc-linux-gnu`) | `native/linux/libsqlite3.a` |
 
-The library needs a Cryo compiler from the 1.0 line built from commit
-`e74210e8` or later (`cryo version` prints the commit after the `+`).
+The library needs Cryo 1.0.0 or later, on Windows or Linux (x86-64).
 
 `Sqlite::sqlite_version()` says which version a program is running with.
 
