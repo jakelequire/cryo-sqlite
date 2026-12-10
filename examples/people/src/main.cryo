@@ -1,0 +1,56 @@
+namespace People;
+
+import Sqlite::{ Connection, Row, SqliteError, Statement, Transaction };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fmt;
+
+type struct Person {
+    name: String;
+    age: i64;
+}
+
+function read_person(row: &Row) -> Result<Person, SqliteError> {
+    return Result::Ok(Person { name: row.get::<String>("name")?, age: row.get::<i64>("age")? });
+}
+
+function add_people(db: mut &Connection) -> Result<(), SqliteError> {
+    const transaction: Transaction = db.transaction()?;
+    {
+        mut insert: Statement = transaction.prepare("insert into people(name, age) values (?1, ?2)")?;
+        const names: [Str] = ["Ada", "Grace", "Linus"];
+        const ages: [i64] = [36, 85, 28];
+        for (index in 0..names.length()) {
+            const name: Str = names[index];
+            const age: i64 = ages[index];
+            insert.execute([&name, &age])?;
+        }
+    }
+    return transaction.commit();
+}
+
+function run() -> Result<(), SqliteError> {
+    mut db: Connection = Connection::open_in_memory()?;
+    db.execute_batch("create table people(id integer primary key, name text not null, age integer not null)")?;
+    add_people(&db)?;
+
+    mut older: Statement = db.prepare("select name, age from people where age > ?1 order by age desc")?;
+    const minimum: i64 = 30;
+    const people: Array<Person> = older.query_map([&minimum], read_person)?;
+    for (person in people.iterate_references()) {
+        fmt::println(f"{person.name} is {person.age}");
+    }
+    fmt::println(f"SQLite {Sqlite::sqlite_version()}");
+    return Result::Ok(());
+}
+
+function main() -> i32 {
+    match (run()) {
+        Result::Ok(_) => { return 0; }
+        Result::Err(error) => {
+            fmt::eprintln(f"error: {error}");
+            return 1;
+        }
+    }
+}

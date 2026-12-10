@@ -1,0 +1,308 @@
+///! A connection to a database: opening it, running SQL on it, and the
+///! state SQLite keeps for it.
+///!
+///! ```cryo
+///! import Sqlite::{ Connection, Row, SqliteError };
+///! import std::collections::string::{ String };
+///! import std::collections::str::{ Str };
+///!
+///! function oldest(name: Str, age: i64) -> Result<String, SqliteError> {
+///!     const db: Connection = Connection::open_in_memory()?;
+///!     db.execute_batch("create table people(name text not null, age integer);")?;
+///!     db.execute("insert into people(name, age) values (?1, ?2)", [&name, &age])?;
+///!     return db.query_row("select name from people order by age desc", [],
+///!         (row: &Row) -> Result<String, SqliteError> { return row.get::<String>(0); });
+///! }
+///! ```
+
+namespace Sqlite::connection;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+
+import Sqlite::ffi;
+import Sqlite::convert::{ ToSql };
+import Sqlite::error::{ SqliteError };
+import Sqlite::statement::{ Row, Statement };
+import Sqlite::transaction::{ Savepoint, Transaction, TransactionBehavior };
+
+/// How a database is opened: a set of SQLite's `SQLITE_OPEN_` flags,
+/// combined with `|`. One of `READ_ONLY` and `READ_WRITE` is always given;
+/// `CREATE` goes with `READ_WRITE`.
+public type struct OpenFlags with [Eq, Clone] {
+    private bits: i32;
+
+    /// Open for reading only; a database that does not exist is an error.
+    const READ_ONLY: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_READONLY };
+    /// Open for reading and writing, where the file allows it.
+    const READ_WRITE: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_READWRITE };
+    /// Create the database when it does not exist.
+    const CREATE: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_CREATE };
+    /// Read the path as a URI (`file:data.db?mode=ro`).
+    const URI: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_URI };
+    /// Open a database held in memory, named by the path for sharing.
+    const MEMORY: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_MEMORY };
+    /// Use the multi-thread mode: the connection must not be used by two
+    /// threads at once.
+    const NO_MUTEX: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_NOMUTEX };
+    /// Use the serialized mode: the connection may be shared between threads.
+    const FULL_MUTEX: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_FULLMUTEX };
+    /// Share one cache between connections to the same database.
+    const SHARED_CACHE: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_SHAREDCACHE };
+    /// Give the connection a cache of its own.
+    const PRIVATE_CACHE: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_PRIVATECACHE };
+    /// Refuse a path that is a symbolic link.
+    const NO_FOLLOW: OpenFlags = OpenFlags { bits: ffi::SQLITE_OPEN_NOFOLLOW };
+
+    /// The flags `Connection::open` uses: read and write, create, read the
+    /// path as a URI, and the serialized threading mode.
+    public static default_flags() -> OpenFlags {
+        return OpenFlags { bits: ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE
+                                 | ffi::SQLITE_OPEN_URI | ffi::SQLITE_OPEN_FULLMUTEX };
+    }
+
+    /// Whether every flag of `other` is in this set.
+    public contains(&this, other: OpenFlags) -> boolean {
+        return (this.bits & other.bits) == other.bits;
+    }
+
+    /// The raw `SQLITE_OPEN_` bits.
+    public bits(&this) -> i32 {
+        return this.bits;
+    }
+}
+
+implement trait BitOr<OpenFlags, OpenFlags> for struct OpenFlags {
+    bitor(&this, other: &OpenFlags) -> OpenFlags {
+        return OpenFlags { bits: this.bits | other.bits };
+    }
+}
+
+/// A connection to a SQLite database. It is closed when it is dropped, once
+/// every statement prepared on it has been finalized; `close` closes it
+/// early and reports an error.
+public type struct Connection {
+    private handle: mut ffi::sqlite3*;
+
+    // ---- opening ---------------------------------------------------------
+
+    /// Open the database at `path`, creating it when it does not exist.
+    /// `path` may be a URI (`file:data.db?mode=ro`); `":memory:"` opens a
+    /// private database held in memory.
+    public static open(path: Str) -> Result<Connection, SqliteError> {
+        return Connection::open_with_flags(path, OpenFlags::default_flags());
+    }
+
+    /// Open a new, private database held in memory. It is gone when the
+    /// connection closes.
+    public static open_in_memory() -> Result<Connection, SqliteError> {
+        return Connection::open_with_flags(":memory:", OpenFlags::default_flags());
+    }
+
+    /// Open the database at `path` with `flags`.
+    public static open_with_flags(path: Str, flags: OpenFlags) -> Result<Connection, SqliteError> {
+        if (path.find_byte(0 as u8).is_some()) {
+            return Result::Err(SqliteError::InvalidPath(String::from_str(path)));
+        }
+        mut terminated: String = String::with_null(path);
+        mut handle: mut ffi::sqlite3* = null;
+        const code: i32 = ffi::sqlite3_open_v2(terminated.as_pointer() as i8*, &handle,
+                                               flags.bits() | ffi::SQLITE_OPEN_EXRESCODE, null);
+        if (code != ffi::SQLITE_OK) {
+            // SQLite hands back a handle even when opening fails (unless it
+            // could not allocate one), to read the error from; it is closed
+            // here.
+            const error: SqliteError = SqliteError::from_connection(handle, code);
+            ffi::sqlite3_close_v2(handle);
+            return Result::Err(error);
+        }
+        ffi::sqlite3_extended_result_codes(handle, 1);
+        return Result::Ok(Connection { handle: handle });
+    }
+
+    /// Close the connection, reporting an error. Statements still prepared
+    /// on it keep it open until they are finalized.
+    public close(mut this) -> Result<(), SqliteError> {
+        const code: i32 = ffi::sqlite3_close_v2(this.handle);
+        const handle: mut ffi::sqlite3* = this.handle;
+        this.handle = null;
+        if (code != ffi::SQLITE_OK) {
+            return Result::Err(SqliteError::from_connection(handle, code));
+        }
+        return Result::Ok(());
+    }
+
+    // ---- running SQL -----------------------------------------------------
+
+    /// Run every statement in `sql`, one after another, with no parameters,
+    /// discarding any rows. For a schema, or a script.
+    public execute_batch(&this, sql: Str) -> Result<(), SqliteError> {
+        mut remaining: Str = sql;
+        loop {
+            const prepared: Option<Statement> = this.prepare_next(&remaining)?;
+            match (prepared) {
+                Option::None => { break; }
+                Option::Some(statement) => {
+                    mut running: Statement = statement;
+                    while (running.step()?) { }
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Run the one statement in `sql` with `parameters` and return how many
+    /// rows it inserted, updated or deleted.
+    public execute(&this, sql: Str, parameters: [virtual &ToSql]) -> Result<i64, SqliteError> {
+        mut statement: Statement = this.prepare(sql)?;
+        return statement.execute(parameters);
+    }
+
+    /// Run the one INSERT in `sql` with `parameters` and return the rowid of
+    /// the row it inserted.
+    public insert(&this, sql: Str, parameters: [virtual &ToSql]) -> Result<i64, SqliteError> {
+        mut statement: Statement = this.prepare(sql)?;
+        return statement.insert(parameters);
+    }
+
+    /// Run the one query in `sql` with `parameters` and read its first row
+    /// through `read`; no row is `QueryReturnedNoRows`.
+    public query_row<T, F>(&this, sql: Str, parameters: [virtual &ToSql], read: F) -> Result<T, SqliteError>
+where F: (&Row) -> Result<T, SqliteError>
+    {
+        mut statement: Statement = this.prepare(sql)?;
+        return statement.query_row::<T, F>(parameters, read);
+    }
+
+    /// Compile the one statement in `sql`, to run as often as wanted. SQL
+    /// after the statement other than whitespace and comments is
+    /// `MultipleStatements`.
+    public prepare(&this, sql: Str) -> Result<Statement, SqliteError> {
+        mut remaining: Str = sql;
+        const prepared: Option<Statement> = this.prepare_next(&remaining)?;
+        return match (prepared) {
+            Option::None => { Result::Err(SqliteError::EmptyStatement) }
+            Option::Some(statement) => {
+                if (this.prepare_next(&remaining)?.is_some()) {
+                    return Result::Err(SqliteError::MultipleStatements);
+                }
+                Result::Ok(statement)
+            }
+        };
+    }
+
+    // Compile the first statement in `remaining` and leave `remaining` at
+    // the text after it; `None` when only whitespace and comments are left.
+    private prepare_next(&this, remaining: mut &Str) -> Result<Option<Statement>, SqliteError> {
+        loop {
+            if (remaining.is_empty()) {
+                return Result::Ok(Option::None);
+            }
+            const start: u8* = remaining.as_pointer();
+            mut handle: mut ffi::sqlite3_stmt* = null;
+            mut tail: const i8* = null;
+            const code: i32 = ffi::sqlite3_prepare_v2(this.handle, start as i8*, remaining.length() as i32,
+                                                      &handle, &tail);
+            if (code != ffi::SQLITE_OK) {
+                return Result::Err(SqliteError::from_connection(this.handle, code));
+            }
+            const consumed: i64 = (tail as i64) - (start as i64);
+            *remaining = remaining.byte_substring(consumed, remaining.length());
+            // A null handle is text that held no statement (whitespace, a
+            // comment); go on to what follows it.
+            if (handle != null) {
+                return Result::Ok(Option::Some(Statement::new(handle, this)));
+            }
+        }
+    }
+
+    // ---- transactions ----------------------------------------------------
+
+    /// Begin a deferred transaction. It rolls back when it is dropped unless
+    /// `commit` was called.
+    public transaction(mut &this) -> Result<Transaction, SqliteError> {
+        return Transaction::begin(this, TransactionBehavior::Deferred);
+    }
+
+    /// Begin a transaction that takes its locks as `behavior` says.
+    public transaction_with_behavior(mut &this, behavior: TransactionBehavior) -> Result<Transaction, SqliteError> {
+        return Transaction::begin(this, behavior);
+    }
+
+    /// Open a savepoint: a transaction that may nest inside another, or
+    /// inside a transaction. It rolls back when it is dropped unless
+    /// `commit` was called.
+    public savepoint(mut &this) -> Result<Savepoint, SqliteError> {
+        return Savepoint::begin(this);
+    }
+
+    // ---- state -----------------------------------------------------------
+
+    /// The rowid of the last row inserted on this connection, or 0.
+    public last_insert_rowid(&this) -> i64 {
+        return ffi::sqlite3_last_insert_rowid(this.handle);
+    }
+
+    /// How many rows the last INSERT, UPDATE or DELETE changed.
+    public changes(&this) -> i64 {
+        return ffi::sqlite3_changes64(this.handle);
+    }
+
+    /// How many rows every INSERT, UPDATE and DELETE since the connection
+    /// opened has changed.
+    public total_changes(&this) -> i64 {
+        return ffi::sqlite3_total_changes64(this.handle);
+    }
+
+    /// Whether the connection is outside any transaction, so each statement
+    /// commits by itself.
+    public is_autocommit(&this) -> boolean {
+        return ffi::sqlite3_get_autocommit(this.handle) != 0;
+    }
+
+    /// Whether the main database is read-only.
+    public is_readonly(&this) -> boolean {
+        return ffi::sqlite3_db_readonly(this.handle, "main" as i8*) == 1;
+    }
+
+    /// The file the main database is stored in, or `None` for a database
+    /// held in memory or a temporary one.
+    public path(&this) -> Option<String> {
+        const name: i8* = ffi::sqlite3_db_filename(this.handle, "main" as i8*);
+        if (name == null || *(name as u8*) == 0 as u8) {
+            return Option::None;
+        }
+        return Option::Some(String::from_string(name as string));
+    }
+
+    /// Wait up to `milliseconds` for a lock another connection holds before
+    /// failing with `DatabaseBusy`; 0 fails at once, which is the default.
+    public busy_timeout(&this, milliseconds: i32) -> Result<(), SqliteError> {
+        const code: i32 = ffi::sqlite3_busy_timeout(this.handle, milliseconds);
+        if (code != ffi::SQLITE_OK) {
+            return Result::Err(SqliteError::from_connection(this.handle, code));
+        }
+        return Result::Ok(());
+    }
+
+    /// Make every running statement on this connection stop at its next
+    /// step with `OperationInterrupted`.
+    public interrupt(&this) -> void {
+        ffi::sqlite3_interrupt(this.handle);
+    }
+
+    /// The raw handle, for calling the C interface (`Sqlite::ffi`) directly.
+    /// It stays owned by this connection: do not close it.
+    public handle(&this) -> mut ffi::sqlite3* {
+        return this.handle;
+    }
+}
+
+implement trait Drop for struct Connection {
+    drop(mut &this) -> void {
+        if (this.handle != null) {
+            ffi::sqlite3_close_v2(this.handle);
+            this.handle = null;
+        }
+    }
+}

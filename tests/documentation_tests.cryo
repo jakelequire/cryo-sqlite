@@ -1,0 +1,105 @@
+![config(testing)]
+namespace documentation_tests;
+
+// The examples in the library's documentation, compiled and run, so a
+// change that breaks one is caught here.
+
+import Sqlite::{ Connection, ErrorCode, Row, SqliteError, Statement, Transaction };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::fs::path::{ PathBuf };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+// lib.cryo
+function age_of(path: Str, name: Str) -> Result<i64, SqliteError> {
+    const db: Connection = Connection::open(path)?;
+    db.execute_batch("create table if not exists people(name text not null, age integer)")?;
+    const age: i64 = 36;
+    db.execute("insert into people(name, age) values (?1, ?2)", [&name, &age])?;
+    return db.query_row("select age from people where name = ?1", [&name],
+        (row: &Row) -> Result<i64, SqliteError> { return row.get::<i64>(0); });
+}
+
+// error.cryo
+function add_user(db: &Connection, name: Str) -> Result<boolean, SqliteError> {
+    match (db.execute("insert into users(name) values (?1)", [&name])) {
+        Result::Ok(_) => { return Result::Ok(true); }
+        Result::Err(error) => {
+            if (error.code() == Option::Some(ErrorCode::ConstraintViolation)) {
+                return Result::Ok(false);
+            }
+            return Result::Err(error);
+        }
+    }
+}
+
+// connection.cryo
+function oldest(name: Str, age: i64) -> Result<String, SqliteError> {
+    const db: Connection = Connection::open_in_memory()?;
+    db.execute_batch("create table people(name text not null, age integer);")?;
+    db.execute("insert into people(name, age) values (?1, ?2)", [&name, &age])?;
+    return db.query_row("select name from people order by age desc", [],
+        (row: &Row) -> Result<String, SqliteError> { return row.get::<String>(0); });
+}
+
+// statement.cryo
+function names_older_than(db: &Connection, age: i64) -> Result<Array<String>, SqliteError> {
+    mut statement: Statement = db.prepare("select name from people where age > ?1 order by name")?;
+    return statement.query_map([&age], (row: &Row) -> Result<String, SqliteError> {
+        return row.get::<String>(0);
+    });
+}
+
+// transaction.cryo
+function transfer(db: mut &Connection, from: i64, to: i64, amount: i64) -> Result<(), SqliteError> {
+    const transaction: Transaction = db.transaction()?;
+    {
+        mut adjust: Statement = transaction.prepare("update accounts set balance = balance + ?1 where id = ?2")?;
+        const debit: i64 = -amount;
+        adjust.execute([&debit, &from])?;
+        adjust.execute([&amount, &to])?;
+    }
+    return transaction.commit();
+}
+
+![test]
+function the_library_example_runs() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = directory.path().join("people.db");
+    return expect_equal(age_of(file.as_str(), "Ada").unwrap(), 36 as i64);
+}
+
+![test]
+function the_error_example_runs() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table users(name text primary key)").unwrap();
+    expect_true(add_user(&db, "ada").unwrap(), "added")?;
+    return expect_false(add_user(&db, "ada").unwrap(), "taken");
+}
+
+![test]
+function the_connection_example_runs() -> Result<(), TestError> {
+    return expect_equal(oldest("Ada", 36).unwrap(), String::from("Ada"));
+}
+
+![test]
+function the_statement_example_runs() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table people(name text, age integer); insert into people values ('Ada', 36), ('Linus', 28);").unwrap();
+    const names: Array<String> = names_older_than(&db, 30).unwrap();
+    expect_equal(names.length(), 1 as i64)?;
+    return expect_equal(names[0].clone(), String::from("Ada"));
+}
+
+![test]
+function the_transaction_example_runs() -> Result<(), TestError> {
+    mut db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table accounts(id integer primary key, balance integer); insert into accounts values (1, 10), (2, 0);").unwrap();
+    transfer(&db, 1, 2, 4).unwrap();
+    const moved: i64 = db.query_row("select balance from accounts where id = 2", [],
+        (row: &Row) -> Result<i64, SqliteError> { return row.get::<i64>(0); }).unwrap();
+    return expect_equal(moved, 4 as i64);
+}

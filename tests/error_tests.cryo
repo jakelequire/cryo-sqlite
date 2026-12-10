@@ -1,0 +1,49 @@
+![config(testing)]
+namespace error_tests;
+
+import Sqlite::{ Connection, ErrorCode, SqliteError };
+import Sqlite::ffi;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+![test]
+function a_unique_violation_carries_its_extended_code() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table users(name text primary key)").unwrap();
+    const name: Str = "ada";
+    db.execute("insert into users values (?1)", [&name]).unwrap();
+    const error: SqliteError = db.execute("insert into users values (?1)", [&name]).unwrap_err();
+    expect_true(error.code() == Option::Some(ErrorCode::ConstraintViolation), "a constraint violation")?;
+    expect_true(error.extended_code() == Option::Some(ffi::SQLITE_CONSTRAINT_PRIMARYKEY), "the primary key's")?;
+    return expect_true(f"{error}".as_str().contains("UNIQUE constraint failed: users.name"), "SQLite's message");
+}
+
+![test]
+function a_not_null_violation_names_the_column() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table t(x integer not null)").unwrap();
+    const missing: Option<i64> = Option::None;
+    const error: SqliteError = db.execute("insert into t values (?1)", [&missing]).unwrap_err();
+    expect_true(error.extended_code() == Option::Some(ffi::SQLITE_CONSTRAINT_NOTNULL), "NOT NULL")?;
+    return expect_true(f"{error}".as_str().contains("t.x"), "names the column");
+}
+
+![test]
+function result_codes_map_to_kinds() -> Result<(), TestError> {
+    expect_true(ErrorCode::from_result_code(ffi::SQLITE_BUSY) == ErrorCode::DatabaseBusy, "busy")?;
+    expect_true(ErrorCode::from_result_code(ffi::SQLITE_IOERR_READ) == ErrorCode::SystemIoFailure, "an extended I/O code")?;
+    return expect_true(ErrorCode::from_result_code(99) == ErrorCode::Unknown, "unknown");
+}
+
+![test]
+function library_errors_have_no_sqlite_code() -> Result<(), TestError> {
+    expect_true(SqliteError::QueryReturnedNoRows.code().is_none(), "no code")?;
+    return expect_equal(f"{SqliteError::ParameterCountMismatch(2, 1)}", String::from("the statement has 2 parameters, and 1 were given"));
+}
+
+![test]
+function codes_display_in_words() -> Result<(), TestError> {
+    return expect_equal(f"{ErrorCode::DatabaseLocked}", String::from("database locked"));
+}

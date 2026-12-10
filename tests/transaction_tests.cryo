@@ -1,0 +1,126 @@
+![config(testing)]
+namespace transaction_tests;
+
+import Sqlite::{ Connection, ErrorCode, Row, Savepoint, SqliteError, Transaction, TransactionBehavior };
+import std::collections::str::{ Str };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::fs::path::{ PathBuf };
+import std::core::ops::{ Deref };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+function accounts() -> Connection {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("
+        create table accounts(id integer primary key, balance integer not null check (balance >= 0));
+        insert into accounts(id, balance) values (1, 100), (2, 0);
+    ").unwrap();
+    return db;
+}
+
+function balance(db: &Connection, id: i64) -> i64 {
+    return db.query_row("select balance from accounts where id = ?1", [&id],
+        (row: &Row) -> Result<i64, SqliteError> { return row.get::<i64>(0); }).unwrap();
+}
+
+function transfer(db: mut &Connection, amount: i64) -> Result<(), SqliteError> {
+    const transaction: Transaction = db.transaction()?;
+    const from: i64 = 1;
+    const to: i64 = 2;
+    (*transaction).execute("update accounts set balance = balance + ?1 where id = ?2", [&amount, &to])?;
+    transaction.deref().execute("update accounts set balance = balance - ?1 where id = ?2", [&amount, &from])?;
+    return transaction.commit();
+}
+
+![test]
+function a_committed_transaction_keeps_its_changes() -> Result<(), TestError> {
+    mut db: Connection = accounts();
+    transfer(&db, 40).unwrap();
+    expect_equal(balance(&db, 1), 60 as i64)?;
+    expect_equal(balance(&db, 2), 40 as i64)?;
+    return expect_true(db.is_autocommit(), "the transaction is over");
+}
+
+![test]
+function a_failing_step_rolls_the_whole_transaction_back() -> Result<(), TestError> {
+    mut db: Connection = accounts();
+    const refused: Result<(), SqliteError> = transfer(&db, 500);
+    expect_true(refused.unwrap_err().code() == Option::Some(ErrorCode::ConstraintViolation), "the check refused it")?;
+    // The credit to account 2 ran before the failing debit, and was undone
+    // when the transaction was dropped.
+    expect_equal(balance(&db, 2), 0 as i64)?;
+    expect_equal(balance(&db, 1), 100 as i64)?;
+    return expect_true(db.is_autocommit(), "rolled back");
+}
+
+![test]
+function an_explicit_rollback_undoes_the_changes() -> Result<(), TestError> {
+    mut db: Connection = accounts();
+    {
+        const transaction: Transaction = db.transaction().unwrap();
+        transaction.execute_batch("delete from accounts").unwrap();
+        transaction.rollback().unwrap();
+    }
+    return expect_equal(balance(&db, 1), 100 as i64);
+}
+
+![test]
+function immediate_takes_the_write_lock_at_once() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = directory.path().join("locks.db");
+    mut first: Connection = Connection::open(file.as_str()).unwrap();
+    first.execute_batch("create table t(x integer)").unwrap();
+    const second: Connection = Connection::open(file.as_str()).unwrap();
+    {
+        const transaction: Transaction = first.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        const refused: Result<(), SqliteError> = second.execute_batch("begin immediate");
+        expect_true(refused.unwrap_err().code() == Option::Some(ErrorCode::DatabaseBusy), "second writer waits")?;
+        transaction.commit().unwrap();
+    }
+    return expect_true(second.execute_batch("begin immediate; commit").is_ok(), "free after commit");
+}
+
+![test]
+function savepoints_nest_and_roll_back_separately() -> Result<(), TestError> {
+    mut db: Connection = accounts();
+    {
+        mut transaction: Transaction = db.transaction().unwrap();
+        transaction.execute_batch("update accounts set balance = 1 where id = 1").unwrap();
+        {
+            mut outer: Savepoint = transaction.savepoint().unwrap();
+            outer.execute_batch("update accounts set balance = 2 where id = 1").unwrap();
+            {
+                const inner: Savepoint = outer.savepoint().unwrap();
+                inner.execute_batch("update accounts set balance = 3 where id = 1").unwrap();
+                // dropped: rolled back to 2
+            }
+            expect_equal(balance(&*outer, 1), 2 as i64)?;
+            outer.commit().unwrap();
+        }
+        expect_equal(balance(&*transaction, 1), 2 as i64)?;
+        transaction.commit().unwrap();
+    }
+    return expect_equal(balance(&db, 1), 2 as i64);
+}
+
+![test]
+function a_savepoint_works_without_a_transaction() -> Result<(), TestError> {
+    mut db: Connection = accounts();
+    {
+        const savepoint: Savepoint = db.savepoint().unwrap();
+        savepoint.execute_batch("delete from accounts").unwrap();
+        savepoint.rollback().unwrap();
+    }
+    expect_equal(balance(&db, 2), 0 as i64)?;
+    return expect_true(db.is_autocommit(), "nothing left open");
+}
+
+![test]
+function a_transaction_cannot_begin_inside_another() -> Result<(), TestError> {
+    mut db: Connection = accounts();
+    db.execute_batch("begin").unwrap();
+    const nested: Result<Transaction, SqliteError> = db.transaction();
+    expect_true(nested.unwrap_err().code() == Option::Some(ErrorCode::SqlError), "BEGIN inside BEGIN is refused")?;
+    db.execute_batch("rollback").unwrap();
+    return Result::Ok(());
+}

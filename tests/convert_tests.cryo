@@ -1,0 +1,179 @@
+![config(testing)]
+namespace convert_tests;
+
+import Sqlite::{ Connection, FromSql, FromSqlError, ParameterSlot, Row, SqliteError, Statement, ToSql,
+                 Value, ValueRef, ValueType };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::test::assert::{ expect_close_f64, expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+// Store `value` in a one-column table and read it back as `T`.
+function round_trip<V, T>(value: &V) -> Result<T, SqliteError>
+where V: ToSql, T: FromSql
+{
+    const db: Connection = Connection::open_in_memory()?;
+    db.execute_batch("create table t(v)")?;
+    db.execute("insert into t values (?1)", [value])?;
+    return db.query_row("select v from t", [], (row: &Row) -> Result<T, SqliteError> {
+        return row.get::<T>(0);
+    });
+}
+
+// Read the result of `sql` (one row, one column) as `T`.
+function select_as<T>(sql: Str) -> Result<T, SqliteError>
+where T: FromSql
+{
+    const db: Connection = Connection::open_in_memory()?;
+    return db.query_row(sql, [], (row: &Row) -> Result<T, SqliteError> { return row.get::<T>(0); });
+}
+
+![test]
+function integers_round_trip() -> Result<(), TestError> {
+    const small: i8 = -12;
+    const medium: i32 = 2000000000;
+    const large: i64 = -9000000000000000000;
+    const wide_unsigned: u32 = 4000000000;
+    expect_equal(round_trip::<i8, i8>(&small).unwrap(), small)?;
+    expect_equal(round_trip::<i32, i32>(&medium).unwrap(), medium)?;
+    expect_equal(round_trip::<i64, i64>(&large).unwrap(), large)?;
+    return expect_equal(round_trip::<u32, u32>(&wide_unsigned).unwrap(), wide_unsigned);
+}
+
+![test]
+function integers_out_of_range_are_refused() -> Result<(), TestError> {
+    const read: Result<u8, SqliteError> = select_as::<u8>("select 300");
+    expect_true(read.unwrap_err() == SqliteError::ColumnConversion(0, FromSqlError::OutOfRange(300)), "300 is no u8")?;
+    const negative: Result<u64, SqliteError> = select_as::<u64>("select -1");
+    return expect_true(negative.unwrap_err() == SqliteError::ColumnConversion(0, FromSqlError::OutOfRange(-1)), "-1 is no u64");
+}
+
+![test]
+function a_u64_too_large_is_not_bound() -> Result<(), TestError> {
+    const huge: u64 = 18446744073709551615;
+    const stored: Result<u64, SqliteError> = round_trip::<u64, u64>(&huge);
+    return expect_true(stored.unwrap_err() == SqliteError::IntegerTooLarge(huge), "too large");
+}
+
+![test]
+function floats_round_trip() -> Result<(), TestError> {
+    const value: f64 = 3.25;
+    expect_close_f64(round_trip::<f64, f64>(&value).unwrap(), 3.25, 0.0)?;
+    const narrow: f32 = 1.5;
+    expect_close_f64(round_trip::<f32, f32>(&narrow).unwrap() as f64, 1.5, 0.0)?;
+    // An integer column reads as a float too.
+    return expect_close_f64(select_as::<f64>("select 7").unwrap(), 7.0, 0.0);
+}
+
+![test]
+function booleans_round_trip() -> Result<(), TestError> {
+    const yes: boolean = true;
+    const no: boolean = false;
+    expect_true(round_trip::<boolean, boolean>(&yes).unwrap(), "true")?;
+    expect_false(round_trip::<boolean, boolean>(&no).unwrap(), "false")?;
+    return expect_equal(round_trip::<boolean, i64>(&yes).unwrap(), 1 as i64);
+}
+
+![test]
+function text_round_trips_whatever_its_characters() -> Result<(), TestError> {
+    const owned: String = String::from("snow ❄ and ice: 氷");
+    expect_equal(round_trip::<String, String>(&owned).unwrap(), owned.clone())?;
+    const view: Str = "a view";
+    expect_equal(round_trip::<Str, String>(&view).unwrap(), String::from("a view"))?;
+    const empty: String = String::new();
+    return expect_equal(round_trip::<String, String>(&empty).unwrap(), String::new());
+}
+
+![test]
+function text_with_an_inner_nul_keeps_it() -> Result<(), TestError> {
+    const text: Str = Str::from_raw("a\0b" as u8*, 3);
+    const back: String = round_trip::<Str, String>(&text).unwrap();
+    return expect_equal(back.length(), 3 as i64);
+}
+
+![test]
+function invalid_utf8_text_is_refused() -> Result<(), TestError> {
+    const read: Result<String, SqliteError> = select_as::<String>("select cast(x'ff' as text)");
+    return expect_true(read.unwrap_err() == SqliteError::ColumnConversion(0, FromSqlError::InvalidUtf8), "not UTF-8");
+}
+
+![test]
+function blobs_round_trip() -> Result<(), TestError> {
+    mut bytes: Array<u8> = Array::new();
+    bytes.push(0 as u8);
+    bytes.push(255 as u8);
+    bytes.push(7 as u8);
+    const back: Array<u8> = round_trip::<Array<u8>, Array<u8>>(&bytes).unwrap();
+    expect_equal(back.length(), 3 as i64)?;
+    expect_equal(back[1], 255 as u8)?;
+    const empty: Array<u8> = Array::new();
+    return expect_equal(round_trip::<Array<u8>, Array<u8>>(&empty).unwrap().length(), 0 as i64);
+}
+
+![test]
+function options_store_and_read_null() -> Result<(), TestError> {
+    const none: Option<i64> = Option::None;
+    const some: Option<i64> = Option::Some(5);
+    expect_true(round_trip::<Option<i64>, Option<i64>>(&none).unwrap().is_none(), "None is NULL")?;
+    expect_true(round_trip::<Option<i64>, Option<i64>>(&some).unwrap() == Option::Some(5), "Some(5)")?;
+    // NULL read as a type that is not an Option is refused.
+    const strict: Result<i64, SqliteError> = select_as::<i64>("select null");
+    return expect_true(strict.unwrap_err() == SqliteError::ColumnConversion(0, FromSqlError::InvalidType(ValueType::Null)),
+                       "NULL is no i64");
+}
+
+![test]
+function the_wrong_storage_class_is_refused() -> Result<(), TestError> {
+    const read: Result<i64, SqliteError> = select_as::<i64>("select 'twelve'");
+    return expect_true(read.unwrap_err() == SqliteError::ColumnConversion(0, FromSqlError::InvalidType(ValueType::Text)),
+                       "text is no i64");
+}
+
+![test]
+function values_read_any_storage_class() -> Result<(), TestError> {
+    expect_true(select_as::<Value>("select null").unwrap() == Value::Null, "null")?;
+    expect_true(select_as::<Value>("select 4").unwrap() == Value::Integer(4), "integer")?;
+    expect_true(select_as::<Value>("select 'x'").unwrap() == Value::Text(String::from("x")), "text")?;
+    expect_true(select_as::<Value>("select x'00'").unwrap().value_type() == ValueType::Blob, "blob")?;
+    const stored: Value = Value::Real(0.5);
+    return expect_true(round_trip::<Value, Value>(&stored).unwrap() == Value::Real(0.5), "real");
+}
+
+![test]
+function mixed_parameters_bind_in_order() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table t(a, b, c, d)").unwrap();
+    const id: i32 = 1;
+    const name: String = String::from("ice");
+    const ratio: f64 = 0.25;
+    const missing: Option<Str> = Option::None;
+    db.execute("insert into t values (?1, ?2, ?3, ?4)", [&id, &name, &ratio, &missing]).unwrap();
+    const types: String = db.query_row("select typeof(a) || typeof(b) || typeof(c) || typeof(d) from t", [],
+        (row: &Row) -> Result<String, SqliteError> { return row.get::<String>(0); }).unwrap();
+    return expect_equal(types, String::from("integertextrealnull"));
+}
+
+// A type of a program's own, stored as a real number.
+type struct Celsius {
+    degrees: f64;
+}
+
+implement trait ToSql for struct Celsius {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+        return slot.bind_real(this.degrees);
+    }
+}
+
+implement trait FromSql for struct Celsius {
+    static from_sql(value: ValueRef) -> Result<Celsius, FromSqlError> {
+        return Result::Ok(Celsius { degrees: f64::from_sql(value)? });
+    }
+}
+
+![test]
+function a_programs_own_type_binds_and_reads() -> Result<(), TestError> {
+    const freezing: Celsius = Celsius { degrees: -4.5 };
+    const back: Celsius = round_trip::<Celsius, Celsius>(&freezing).unwrap();
+    return expect_close_f64(back.degrees, -4.5, 0.0);
+}

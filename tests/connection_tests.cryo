@@ -1,0 +1,184 @@
+![config(testing)]
+namespace connection_tests;
+
+import Sqlite;
+import Sqlite::{ Connection, ErrorCode, OpenFlags, Row, SqliteError, Statement };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::fs::path::{ PathBuf };
+import std::test::assert::{ expect_equal, expect_error, expect_false, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function count_rows(db: &Connection, table_sql: Str) -> i64 {
+    return db.query_row(table_sql, [], (row: &Row) -> Result<i64, SqliteError> { return row.get(0); }).unwrap();
+}
+
+![test]
+function reports_the_linked_version() -> Result<(), TestError> {
+    expect_true(Sqlite::sqlite_version().starts_with("3."), "version starts with 3.")?;
+    return expect_true(Sqlite::sqlite_version_number() >= 3050000, "at least 3.50");
+}
+
+![test]
+function inserts_and_reads_back() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table people(name text not null, age integer)").unwrap();
+    const name: Str = "Ada";
+    const age: i64 = 36;
+    expect_equal(db.execute("insert into people(name, age) values (?1, ?2)", [&name, &age]).unwrap(), 1 as i64)?;
+    const read: i64 = db.query_row("select age from people where name = ?1", [&name],
+        (row: &Row) -> Result<i64, SqliteError> { return row.get(0); }).unwrap();
+    return expect_equal(read, 36 as i64);
+}
+
+![test]
+function a_file_database_keeps_its_rows_across_connections() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = directory.path().join("kept.db");
+    {
+        const db: Connection = Connection::open(file.as_str()).unwrap();
+        db.execute_batch("create table t(x integer); insert into t values (1), (2), (3);").unwrap();
+        expect_true(db.path().is_some(), "a file database has a path")?;
+        db.close().unwrap();
+    }
+    const again: Connection = Connection::open(file.as_str()).unwrap();
+    return expect_equal(count_rows(&again, "select count(*) from t"), 3 as i64);
+}
+
+![test]
+function a_memory_database_has_no_path() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    return expect_none(&db.path(), "no path for :memory:");
+}
+
+![test]
+function read_only_refuses_writes() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = directory.path().join("ro.db");
+    {
+        const writer: Connection = Connection::open(file.as_str()).unwrap();
+        writer.execute_batch("create table t(x integer)").unwrap();
+    }
+    const reader: Connection = Connection::open_with_flags(file.as_str(), OpenFlags::READ_ONLY).unwrap();
+    expect_true(reader.is_readonly(), "opened read-only")?;
+    const refused: Result<i64, SqliteError> = reader.execute("insert into t values (1)", []);
+    return expect_true(refused.unwrap_err().code() == Option::Some(ErrorCode::ReadOnly), "write refused as read-only");
+}
+
+![test]
+function opening_a_missing_file_read_only_fails() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = directory.path().join("missing.db");
+    const opened: Result<Connection, SqliteError> = Connection::open_with_flags(file.as_str(), OpenFlags::READ_ONLY);
+    return expect_true(opened.unwrap_err().code() == Option::Some(ErrorCode::CannotOpen), "cannot open");
+}
+
+![test]
+function a_path_holding_nul_is_refused() -> Result<(), TestError> {
+    const path: String = String::from_str(Str::from_raw("a\0b" as u8*, 3));
+    const opened: Result<Connection, SqliteError> = Connection::open(path.as_str());
+    return expect_true(opened.unwrap_err() == SqliteError::InvalidPath(path.clone()), "InvalidPath");
+}
+
+![test]
+function open_flags_combine() -> Result<(), TestError> {
+    const flags: OpenFlags = OpenFlags::READ_WRITE | OpenFlags::CREATE;
+    expect_true(flags.contains(OpenFlags::CREATE), "has CREATE")?;
+    expect_false(flags.contains(OpenFlags::URI), "no URI")?;
+    return expect_true(OpenFlags::default_flags().contains(flags), "default has both");
+}
+
+![test]
+function execute_batch_runs_every_statement() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("
+        -- a comment before the first statement
+        create table t(x integer);
+        insert into t values (1);
+        insert into t values (2); /* and one after */
+        select * from t;
+    ").unwrap();
+    return expect_equal(count_rows(&db, "select count(*) from t"), 2 as i64);
+}
+
+![test]
+function execute_batch_stops_at_the_first_error() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    const ran: Result<(), SqliteError> = db.execute_batch("create table t(x integer); insert into nowhere values (1); insert into t values (1);");
+    expect_true(ran.unwrap_err().code() == Option::Some(ErrorCode::SqlError), "missing table is an SQL error")?;
+    return expect_equal(count_rows(&db, "select count(*) from t"), 0 as i64);
+}
+
+![test]
+function prepare_refuses_two_statements() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    const prepared: Result<Statement, SqliteError> = db.prepare("select 1; select 2");
+    return expect_true(prepared.unwrap_err() == SqliteError::MultipleStatements, "MultipleStatements");
+}
+
+![test]
+function prepare_allows_a_trailing_comment() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    const prepared: Result<Statement, SqliteError> = db.prepare("select 1;  -- done\n");
+    return expect_true(prepared.is_ok(), "one statement and a comment");
+}
+
+![test]
+function prepare_refuses_empty_sql() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    const prepared: Result<Statement, SqliteError> = db.prepare("  /* nothing */ ");
+    return expect_true(prepared.unwrap_err() == SqliteError::EmptyStatement, "EmptyStatement");
+}
+
+![test]
+function syntax_errors_carry_sqlites_message() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    const prepared: Result<Statement, SqliteError> = db.prepare("selectx 1");
+    const error: SqliteError = prepared.unwrap_err();
+    expect_true(error.code() == Option::Some(ErrorCode::SqlError), "SqlError")?;
+    return expect_true(f"{error}".as_str().contains("syntax error"), "message names the syntax error");
+}
+
+![test]
+function counts_changes_and_rowids() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("create table t(id integer primary key, x integer)").unwrap();
+    const first: i64 = 10;
+    const second: i64 = 20;
+    expect_equal(db.insert("insert into t(x) values (?1)", [&first]).unwrap(), 1 as i64)?;
+    expect_equal(db.insert("insert into t(x) values (?1)", [&second]).unwrap(), 2 as i64)?;
+    expect_equal(db.last_insert_rowid(), 2 as i64)?;
+    expect_equal(db.execute("update t set x = x + 1", []).unwrap(), 2 as i64)?;
+    expect_equal(db.changes(), 2 as i64)?;
+    return expect_equal(db.total_changes(), 4 as i64);
+}
+
+![test]
+function autocommit_follows_transactions() -> Result<(), TestError> {
+    mut db: Connection = Connection::open_in_memory().unwrap();
+    expect_true(db.is_autocommit(), "autocommit outside a transaction")?;
+    db.execute_batch("begin").unwrap();
+    expect_false(db.is_autocommit(), "not inside one")?;
+    db.execute_batch("commit").unwrap();
+    return expect_true(db.is_autocommit(), "autocommit again");
+}
+
+![test]
+function busy_timeout_is_accepted() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    return expect_true(db.busy_timeout(250).is_ok(), "busy timeout set");
+}
+
+![test]
+function a_second_writer_sees_the_database_busy() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = directory.path().join("busy.db");
+    const first: Connection = Connection::open(file.as_str()).unwrap();
+    first.execute_batch("create table t(x integer); begin immediate; insert into t values (1);").unwrap();
+    const second: Connection = Connection::open(file.as_str()).unwrap();
+    const refused: Result<(), SqliteError> = second.execute_batch("begin immediate");
+    expect_true(refused.unwrap_err().code() == Option::Some(ErrorCode::DatabaseBusy), "busy")?;
+    first.execute_batch("commit").unwrap();
+    return expect_true(second.execute_batch("begin immediate; commit").is_ok(), "free once committed");
+}

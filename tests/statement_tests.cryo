@@ -1,0 +1,211 @@
+![config(testing)]
+namespace statement_tests;
+
+import Sqlite::{ Connection, Row, Rows, SqliteError, Statement, ValueRef, ValueType };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::test::assert::{ expect_equal, expect_false, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function people() -> Connection {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    db.execute_batch("
+        create table people(id integer primary key, name varchar(40) not null, age integer);
+        insert into people(name, age) values ('Ada', 36), ('Grace', 85), ('Linus', 28);
+    ").unwrap();
+    return db;
+}
+
+function read_name(row: &Row) -> Result<String, SqliteError> {
+    return row.get("name");
+}
+
+![test]
+function binds_by_position_and_by_name() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select count(*) from people where age > :minimum and name != ?2").unwrap();
+    expect_equal(statement.parameter_count(), 2)?;
+    expect_true(statement.parameter_position_of(":minimum") == Option::Some(1), "named parameter at 1")?;
+    expect_true(statement.parameter_name(1) == Option::Some(String::from(":minimum")), "name of 1")?;
+    expect_true(statement.parameter_name(2) == Option::Some(String::from("?2")), "?2 is named by its number")?;
+    const minimum: i64 = 30;
+    const excluded: Str = "Grace";
+    statement.bind(":minimum", &minimum).unwrap();
+    statement.bind(2, &excluded).unwrap();
+    mut rows: Rows = statement.query_bound();
+    const row: Row = rows.next().unwrap().unwrap();
+    const count: i64 = row.get::<i64>(0).unwrap();
+    return expect_equal(count, 1 as i64);
+}
+
+![test]
+function refuses_bad_parameter_indexes() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select ?1, :name").unwrap();
+    const value: i64 = 1;
+    expect_true(statement.bind(0, &value).unwrap_err() == SqliteError::InvalidParameterIndex(0), "index 0")?;
+    expect_true(statement.bind(3, &value).unwrap_err() == SqliteError::InvalidParameterIndex(3), "index 3")?;
+    return expect_true(statement.bind(":other", &value).unwrap_err() == SqliteError::InvalidParameterName(String::from(":other")),
+                       "unknown name");
+}
+
+![test]
+function refuses_the_wrong_number_of_parameters() -> Result<(), TestError> {
+    const db: Connection = people();
+    const value: i64 = 1;
+    const refused: Result<i64, SqliteError> = db.execute("update people set age = ?1 where id = ?2", [&value]);
+    return expect_true(refused.unwrap_err() == SqliteError::ParameterCountMismatch(2, 1), "2 wanted, 1 given");
+}
+
+![test]
+function reads_rows_one_at_a_time() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select name, age from people order by age").unwrap();
+    mut rows: Rows = statement.query([]).unwrap();
+    mut names: Array<String> = Array::new();
+    mut total: i64 = 0;
+    loop {
+        match (rows.next().unwrap()) {
+            Option::Some(row) => {
+                names.push(row.get::<String>(0).unwrap());
+                const age: i64 = row.get::<i64>("age").unwrap();
+                total = total + age;
+            }
+            Option::None => { break; }
+        }
+    }
+    expect_equal(names.length(), 3 as i64)?;
+    expect_equal(names[0].clone(), String::from("Linus"))?;
+    expect_equal(total, 149 as i64)?;
+    return expect_true(rows.next().unwrap().is_none(), "stays finished");
+}
+
+![test]
+function maps_every_row() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select name from people where age > ?1 order by name").unwrap();
+    const minimum: i64 = 30;
+    const names: Array<String> = statement.query_map([&minimum], read_name).unwrap();
+    expect_equal(names.length(), 2 as i64)?;
+    expect_equal(names[0].clone(), String::from("Ada"))?;
+    return expect_equal(names[1].clone(), String::from("Grace"));
+}
+
+![test]
+function maps_with_a_capturing_closure() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select age from people order by id").unwrap();
+    const offset: i64 = 100;
+    const ages: Array<i64> = statement.query_map([], (row: &Row) -> Result<i64, SqliteError> {
+        const age: i64 = row.get::<i64>(0)?;
+        return Result::Ok(age + offset);
+    }).unwrap();
+    return expect_equal(ages[1], 185 as i64);
+}
+
+![test]
+function a_statement_runs_again_with_new_parameters() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("insert into people(name, age) values (?1, ?2)").unwrap();
+    mut age: i64 = 1;
+    for (name in ["a", "b", "c", "d"]) {
+        const text: Str = name;
+        statement.execute([&text, &age]).unwrap();
+        age = age + 1;
+    }
+    const count: i64 = db.query_row("select count(*) from people", [], (row: &Row) -> Result<i64, SqliteError> {
+        return row.get(0);
+    }).unwrap();
+    return expect_equal(count, 7 as i64);
+}
+
+![test]
+function query_row_without_rows_is_an_error() -> Result<(), TestError> {
+    const db: Connection = people();
+    const minimum: i64 = 1000;
+    const found: Result<String, SqliteError> = db.query_row("select name from people where age > ?1", [&minimum], read_name);
+    return expect_true(found.unwrap_err() == SqliteError::QueryReturnedNoRows, "QueryReturnedNoRows");
+}
+
+![test]
+function exists_says_whether_there_is_a_row() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select 1 from people where name = ?1").unwrap();
+    const present: Str = "Ada";
+    const absent: Str = "Bob";
+    expect_true(statement.exists([&present]).unwrap(), "Ada exists")?;
+    return expect_false(statement.exists([&absent]).unwrap(), "Bob does not");
+}
+
+![test]
+function execute_refuses_a_query() -> Result<(), TestError> {
+    const db: Connection = people();
+    const refused: Result<i64, SqliteError> = db.execute("select * from people", []);
+    return expect_true(refused.unwrap_err() == SqliteError::ExecuteReturnedRows, "ExecuteReturnedRows");
+}
+
+![test]
+function describes_its_columns() -> Result<(), TestError> {
+    const db: Connection = people();
+    const statement: Statement = db.prepare("select id, name, age + 1 as next_age from people").unwrap();
+    expect_equal(statement.column_count(), 3)?;
+    const names: Array<String> = statement.column_names().unwrap();
+    expect_equal(names[2].clone(), String::from("next_age"))?;
+    expect_equal(statement.column_position_of("NAME").unwrap(), 1)?;
+    expect_true(statement.column_position_of("missing").unwrap_err() == SqliteError::InvalidColumnName(String::from("missing")),
+                "no such column")?;
+    expect_true(statement.column_declared_type(1).unwrap() == Option::Some(String::from("varchar(40)")), "declared type")?;
+    expect_none(&statement.column_declared_type(2).unwrap(), "an expression has none")?;
+    return expect_true(statement.column_name(3).unwrap_err() == SqliteError::InvalidColumnIndex(3), "past the end");
+}
+
+![test]
+function reads_values_by_reference() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    mut statement: Statement = db.prepare("select null, 7, 2.5, 'text', x'0102'").unwrap();
+    mut rows: Rows = statement.query([]).unwrap();
+    const row: Row = rows.next().unwrap().unwrap();
+    expect_true(row.get_ref(0).unwrap().value_type() == ValueType::Null, "null")?;
+    expect_true(row.get_ref(1).unwrap().value_type() == ValueType::Integer, "integer")?;
+    expect_true(row.get_ref(2).unwrap().value_type() == ValueType::Real, "real")?;
+    expect_true(row.get_ref(3).unwrap().value_type() == ValueType::Text, "text")?;
+    match (row.get_ref(4).unwrap()) {
+        ValueRef::Blob(bytes) => { expect_equal(bytes.length(), 2 as i64)?; }
+        _ => { return expect_true(false, "a blob"); }
+    }
+    return expect_true(row.get_ref(5).unwrap_err() == SqliteError::InvalidColumnIndex(5), "past the end");
+}
+
+![test]
+function knows_its_sql() -> Result<(), TestError> {
+    const db: Connection = people();
+    mut statement: Statement = db.prepare("select name from people where age = ?1").unwrap();
+    const age: i64 = 36;
+    statement.bind(1, &age).unwrap();
+    expect_equal(statement.sql(), String::from("select name from people where age = ?1"))?;
+    expect_true(statement.expanded_sql() == Option::Some(String::from("select name from people where age = 36")), "expanded")?;
+    expect_true(statement.is_readonly(), "a select is read-only")?;
+    const insert: Statement = db.prepare("insert into people(name) values ('x')").unwrap();
+    return expect_false(insert.is_readonly(), "an insert is not");
+}
+
+![test]
+function dropping_part_read_rows_releases_the_statement() -> Result<(), TestError> {
+    mut db: Connection = people();
+    {
+        mut statement: Statement = db.prepare("select name from people").unwrap();
+        mut rows: Rows = statement.query([]).unwrap();
+        rows.next().unwrap();
+    }
+    // A statement left mid-read would keep the read transaction open and
+    // make this connection refuse to begin a write one.
+    return expect_true(db.execute_batch("begin immediate; delete from people; commit").is_ok(), "nothing left running");
+}
+
+![test]
+function a_bare_question_mark_has_no_name() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    const statement: Statement = db.prepare("select ?").unwrap();
+    return expect_none(&statement.parameter_name(1), "a bare ? has no name");
+}

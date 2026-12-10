@@ -1,12 +1,18 @@
 [project]
-project_name = "."
+project_name = "cryo-sqlite"
 output_dir = "build"
 
 [lib]
-name = "."
+name = "cryo-sqlite"
 source_dir = "src"
 version = "0.1.0"
 
 [compiler]
+
+[link.windows]
+static = ["native/windows/libsqlite3.a"]
+
+[link.unix]
+system = ["sqlite3"]
 
 [dependencies]

@@ -1,0 +1,358 @@
+///! Converting between Cryo values and SQLite's. `ToSql` binds a value to a
+///! statement's parameter, and `FromSql` reads one from a column. The
+///! library implements both for the integers, `f32` and `f64`, `boolean`,
+///! `String`, `Array<u8>` (a blob), `Value` and `Option<T>` (`None` as
+///! NULL), and `ToSql` for `Str` and `string` too. A type of a program's
+///! own implements them to be bound and read directly:
+///!
+///! ```cryo
+///! import Sqlite::{ FromSql, FromSqlError, ParameterSlot, SqliteError, ToSql, ValueRef, ValueType };
+///!
+///! type struct Celsius { degrees: f64; }
+///!
+///! implement trait ToSql for struct Celsius {
+///!     bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+///!         return slot.bind_real(this.degrees);
+///!     }
+///! }
+///!
+///! implement trait FromSql for struct Celsius {
+///!     static from_sql(value: ValueRef) -> Result<Celsius, FromSqlError> {
+///!         return Result::Ok(Celsius { degrees: f64::from_sql(value)? });
+///!     }
+///! }
+///! ```
+
+namespace Sqlite::convert;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+import std::alloc::allocator::{ GlobalAllocator };
+
+import Sqlite::ffi;
+import Sqlite::error::{ FromSqlError, SqliteError };
+import Sqlite::value::{ Value, ValueRef };
+
+/// One parameter of a prepared statement, given to `ToSql.bind_to` to bind a
+/// value to. Each `bind_` method stores one storage class; text and blobs
+/// are copied, so the value bound need not outlive the call.
+public type struct ParameterSlot {
+    private statement: mut ffi::sqlite3_stmt*;
+    private index: i32;
+
+    internal static new(statement: mut ffi::sqlite3_stmt*, index: i32) -> ParameterSlot {
+        return ParameterSlot { statement: statement, index: index };
+    }
+
+    /// The parameter's position, from 1.
+    public index(&this) -> i32 {
+        return this.index;
+    }
+
+    /// Bind SQL NULL.
+    public bind_null(&this) -> Result<(), SqliteError> {
+        return this.checked(ffi::sqlite3_bind_null(this.statement, this.index));
+    }
+
+    /// Bind an integer.
+    public bind_integer(&this, value: i64) -> Result<(), SqliteError> {
+        return this.checked(ffi::sqlite3_bind_int64(this.statement, this.index, value));
+    }
+
+    /// Bind a floating-point number.
+    public bind_real(&this, value: f64) -> Result<(), SqliteError> {
+        return this.checked(ffi::sqlite3_bind_double(this.statement, this.index, value));
+    }
+
+    /// Bind UTF-8 text, copied. Empty text is stored as empty text, never as
+    /// NULL.
+    public bind_text(&this, text: Str) -> Result<(), SqliteError> {
+        // SQLite reads a null pointer as NULL whatever the length, and an
+        // empty view may hold one; point it at an empty literal instead.
+        mut bytes: u8* = text.as_pointer();
+        if (bytes == null) {
+            bytes = "" as u8*;
+        }
+        const code: i32 = ffi::sqlite3_bind_text64(this.statement, this.index, bytes as i8*,
+                                                   text.length() as u64, ParameterSlot::transient(),
+                                                   ffi::SQLITE_UTF8 as u8);
+        return this.checked(code);
+    }
+
+    /// Bind a blob, copied. An empty blob is stored as an empty blob, never
+    /// as NULL.
+    public bind_blob(&this, bytes: &Slice<u8>) -> Result<(), SqliteError> {
+        if (bytes.length() == 0) {
+            // A null pointer would be read as NULL.
+            return this.bind_zero_blob(0);
+        }
+        const code: i32 = ffi::sqlite3_bind_blob64(this.statement, this.index, bytes.as_pointer() as void*,
+                                                   bytes.length() as u64, ParameterSlot::transient());
+        return this.checked(code);
+    }
+
+    /// Bind a blob of `length` zero bytes, to be written later.
+    public bind_zero_blob(&this, length: u64) -> Result<(), SqliteError> {
+        return this.checked(ffi::sqlite3_bind_zeroblob64(this.statement, this.index, length));
+    }
+
+    private checked(&this, code: i32) -> Result<(), SqliteError> {
+        if (code == ffi::SQLITE_OK) {
+            return Result::Ok(());
+        }
+        if (code == ffi::SQLITE_RANGE) {
+            return Result::Err(SqliteError::InvalidParameterIndex(this.index));
+        }
+        return Result::Err(SqliteError::from_connection(ffi::sqlite3_db_handle(this.statement), code));
+    }
+
+    // SQLITE_TRANSIENT, the destructor value that tells SQLite to copy the
+    // bytes before the call returns. The header spells it as a cast macro,
+    // which binding generation does not carry over.
+    private static transient() -> ffi::sqlite3_destructor_type {
+        unsafe {
+            return (-1 as i64) as ffi::sqlite3_destructor_type;
+        }
+    }
+}
+
+/// A value that can be bound to a statement's parameter.
+public type trait ToSql {
+    /// Bind this value to `slot`.
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError>;
+}
+
+/// A value that can be read from a column.
+public type trait FromSql {
+    /// Read a value of this type from `value`, or say why it cannot be.
+    static from_sql(value: ValueRef) -> Result<This, FromSqlError>;
+}
+
+// ---- ToSql -------------------------------------------------------------
+
+implement trait ToSql for boolean {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+        if (*this) { return slot.bind_integer(1); }
+        return slot.bind_integer(0);
+    }
+}
+
+implement trait ToSql for i8 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this as i64); }
+}
+
+implement trait ToSql for i16 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this as i64); }
+}
+
+implement trait ToSql for i32 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this as i64); }
+}
+
+implement trait ToSql for i64 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this); }
+}
+
+implement trait ToSql for u8 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this as i64); }
+}
+
+implement trait ToSql for u16 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this as i64); }
+}
+
+implement trait ToSql for u32 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_integer(*this as i64); }
+}
+
+implement trait ToSql for u64 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+        if (*this > i64::MAX as u64) {
+            return Result::Err(SqliteError::IntegerTooLarge(*this));
+        }
+        return slot.bind_integer(*this as i64);
+    }
+}
+
+implement trait ToSql for f32 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_real(*this as f64); }
+}
+
+implement trait ToSql for f64 {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_real(*this); }
+}
+
+implement trait ToSql for Str {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_text(*this); }
+}
+
+implement trait ToSql for string {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_text(Str::new(*this)); }
+}
+
+implement trait ToSql for struct String<GlobalAllocator> {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_text(this.as_str()); }
+}
+
+implement trait ToSql for struct Array<u8, GlobalAllocator> {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> { return slot.bind_blob(this.as_slice()); }
+}
+
+implement trait ToSql for enum Value {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+        return this.as_ref().bind_to(slot);
+    }
+}
+
+implement trait ToSql for enum ValueRef {
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+        return match (this) {
+            ValueRef::Null => { slot.bind_null() }
+            ValueRef::Integer(value) => { slot.bind_integer(value) }
+            ValueRef::Real(value) => { slot.bind_real(value) }
+            ValueRef::Text(text) => { slot.bind_text(text) }
+            ValueRef::Blob(bytes) => { slot.bind_blob(bytes) }
+        };
+    }
+}
+
+implement<T> trait ToSql for enum Option<T>
+where T: ToSql
+{
+    bind_to(&this, slot: &ParameterSlot) -> Result<(), SqliteError> {
+        return match (this) {
+            Option::Some(value) => { value.bind_to(slot) }
+            Option::None => { slot.bind_null() }
+        };
+    }
+}
+
+// ---- FromSql -----------------------------------------------------------
+
+/// The integer in `value`, or why there is none.
+function integer_of(value: ValueRef) -> Result<i64, FromSqlError> {
+    return match (value) {
+        ValueRef::Integer(integer) => { Result::Ok(integer) }
+        _ => { Result::Err(FromSqlError::InvalidType(value.value_type())) }
+    };
+}
+
+/// The integer in `value`, refused when it is outside `minimum..=maximum`.
+function integer_in(value: ValueRef, minimum: i64, maximum: i64) -> Result<i64, FromSqlError> {
+    const integer: i64 = integer_of(value)?;
+    if (integer < minimum || integer > maximum) {
+        return Result::Err(FromSqlError::OutOfRange(integer));
+    }
+    return Result::Ok(integer);
+}
+
+implement trait FromSql for boolean {
+    static from_sql(value: ValueRef) -> Result<boolean, FromSqlError> {
+        return Result::Ok(integer_of(value)? != 0);
+    }
+}
+
+implement trait FromSql for i8 {
+    static from_sql(value: ValueRef) -> Result<i8, FromSqlError> {
+        return Result::Ok(integer_in(value, i8::MIN as i64, i8::MAX as i64)? as i8);
+    }
+}
+
+implement trait FromSql for i16 {
+    static from_sql(value: ValueRef) -> Result<i16, FromSqlError> {
+        return Result::Ok(integer_in(value, i16::MIN as i64, i16::MAX as i64)? as i16);
+    }
+}
+
+implement trait FromSql for i32 {
+    static from_sql(value: ValueRef) -> Result<i32, FromSqlError> {
+        return Result::Ok(integer_in(value, i32::MIN as i64, i32::MAX as i64)? as i32);
+    }
+}
+
+implement trait FromSql for i64 {
+    static from_sql(value: ValueRef) -> Result<i64, FromSqlError> {
+        return integer_of(value);
+    }
+}
+
+implement trait FromSql for u8 {
+    static from_sql(value: ValueRef) -> Result<u8, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, u8::MAX as i64)? as u8);
+    }
+}
+
+implement trait FromSql for u16 {
+    static from_sql(value: ValueRef) -> Result<u16, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, u16::MAX as i64)? as u16);
+    }
+}
+
+implement trait FromSql for u32 {
+    static from_sql(value: ValueRef) -> Result<u32, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, u32::MAX as i64)? as u32);
+    }
+}
+
+implement trait FromSql for u64 {
+    static from_sql(value: ValueRef) -> Result<u64, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, i64::MAX)? as u64);
+    }
+}
+
+implement trait FromSql for f64 {
+    static from_sql(value: ValueRef) -> Result<f64, FromSqlError> {
+        return match (value) {
+            ValueRef::Real(real) => { Result::Ok(real) }
+            ValueRef::Integer(integer) => { Result::Ok(integer as f64) }
+            _ => { Result::Err(FromSqlError::InvalidType(value.value_type())) }
+        };
+    }
+}
+
+implement trait FromSql for f32 {
+    static from_sql(value: ValueRef) -> Result<f32, FromSqlError> {
+        return Result::Ok(f64::from_sql(value)? as f32);
+    }
+}
+
+implement trait FromSql for struct String<GlobalAllocator> {
+    static from_sql(value: ValueRef) -> Result<String, FromSqlError> {
+        return match (value) {
+            ValueRef::Text(text) => { Result::Ok(String::from_str(text)) }
+            _ => { Result::Err(FromSqlError::InvalidType(value.value_type())) }
+        };
+    }
+}
+
+implement trait FromSql for struct Array<u8, GlobalAllocator> {
+    static from_sql(value: ValueRef) -> Result<Array<u8>, FromSqlError> {
+        return match (value) {
+            ValueRef::Blob(bytes) => {
+                mut owned: Array<u8> = Array::with_capacity(bytes.length());
+                owned.append(bytes);
+                Result::Ok(owned)
+            }
+            _ => { Result::Err(FromSqlError::InvalidType(value.value_type())) }
+        };
+    }
+}
+
+implement trait FromSql for enum Value {
+    static from_sql(value: ValueRef) -> Result<Value, FromSqlError> {
+        return Result::Ok(value.to_owned());
+    }
+}
+
+implement<T> trait FromSql for enum Option<T>
+where T: FromSql
+{
+    static from_sql(value: ValueRef) -> Result<Option<T>, FromSqlError> {
+        return match (value) {
+            ValueRef::Null => { Result::Ok(Option::None) }
+            _ => { Result::Ok(Option::Some(T::from_sql(value)?)) }
+        };
+    }
+}

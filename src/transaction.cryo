@@ -1,0 +1,151 @@
+///! Transactions and savepoints. Each one rolls back when it is dropped
+///! unless it was committed, so an early `return` or a `?` leaves the
+///! database as it was. Both read as the connection they run on, so
+///! statements are run through them directly.
+///!
+///! ```cryo
+///! import Sqlite::{ Connection, SqliteError, Statement, Transaction };
+///!
+///! function transfer(db: mut &Connection, from: i64, to: i64, amount: i64) -> Result<(), SqliteError> {
+///!     const transaction: Transaction = db.transaction()?;
+///!     {
+///!         mut adjust: Statement = transaction.prepare("update accounts set balance = balance + ?1 where id = ?2")?;
+///!         const debit: i64 = -amount;
+///!         adjust.execute([&debit, &from])?;
+///!         adjust.execute([&amount, &to])?;
+///!     }
+///!     return transaction.commit();
+///! }
+///! ```
+
+namespace Sqlite::transaction;
+
+import std::core::hash::{ Hash };
+import std::fmt::display::{ Debug };
+import std::core::ops::{ Deref };
+
+import Sqlite::connection::{ Connection };
+import Sqlite::error::{ SqliteError };
+
+/// When a transaction takes its locks.
+public type enum TransactionBehavior with [Eq, Clone, Hash, Debug] {
+    /// No lock until the first read or write (`BEGIN DEFERRED`).
+    Deferred;
+    /// The write lock at once (`BEGIN IMMEDIATE`), so a later write never
+    /// fails as busy.
+    Immediate;
+    /// The write lock at once, and in rollback-journal mode no reader
+    /// either (`BEGIN EXCLUSIVE`).
+    Exclusive;
+}
+
+/// A transaction on a connection, from `Connection.transaction`. It rolls
+/// back when dropped unless `commit` was called; it reads as its
+/// connection, so `transaction.prepare(...)` prepares a statement that runs
+/// inside it; drop such statements before calling `commit`.
+public type struct Transaction {
+    private connection: mut &Connection;
+    private finished: boolean;
+
+    internal static begin(connection: mut &Connection, behavior: TransactionBehavior) -> Result<Transaction, SqliteError> {
+        const sql: string = match (behavior) {
+            TransactionBehavior::Deferred => { "BEGIN DEFERRED" }
+            TransactionBehavior::Immediate => { "BEGIN IMMEDIATE" }
+            TransactionBehavior::Exclusive => { "BEGIN EXCLUSIVE" }
+        };
+        connection.execute_batch(sql)?;
+        return Result::Ok(Transaction { connection: connection, finished: false });
+    }
+
+    /// Make the transaction's changes permanent.
+    public commit(mut this) -> Result<(), SqliteError> {
+        this.finished = true;
+        return this.connection.execute_batch("COMMIT");
+    }
+
+    /// Undo the transaction's changes, reporting an error; dropping the
+    /// transaction undoes them too.
+    public rollback(mut this) -> Result<(), SqliteError> {
+        this.finished = true;
+        return this.connection.execute_batch("ROLLBACK");
+    }
+
+    /// Open a savepoint inside this transaction.
+    public savepoint(mut &this) -> Result<Savepoint, SqliteError> {
+        return Savepoint::begin(this.connection);
+    }
+}
+
+implement trait Deref for struct Transaction {
+    type Target = Connection;
+
+    deref(&this) -> &Connection {
+        return &*this.connection;
+    }
+}
+
+implement trait Drop for struct Transaction {
+    drop(mut &this) -> void {
+        // The connection may already be outside the transaction: a failed
+        // COMMIT, or a constraint whose conflict clause rolls back. The
+        // rollback is then not needed, and is skipped.
+        if (!this.finished && !this.connection.is_autocommit()) {
+            const _: Result<(), SqliteError> = this.connection.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// A savepoint: a transaction that nests, from `Connection.savepoint`,
+/// `Transaction.savepoint` or `Savepoint.savepoint`. It rolls back when
+/// dropped unless `commit` was called.
+public type struct Savepoint {
+    private connection: mut &Connection;
+    private finished: boolean;
+
+    internal static begin(connection: mut &Connection) -> Result<Savepoint, SqliteError> {
+        // Every savepoint has the same name: savepoints nest as borrows do,
+        // so RELEASE and ROLLBACK TO always name the innermost one.
+        connection.execute_batch("SAVEPOINT cryo_sqlite_savepoint")?;
+        return Result::Ok(Savepoint { connection: connection, finished: false });
+    }
+
+    /// Keep the savepoint's changes, as part of whatever encloses it; at the
+    /// outermost level they are made permanent.
+    public commit(mut this) -> Result<(), SqliteError> {
+        this.finished = true;
+        return this.connection.execute_batch("RELEASE cryo_sqlite_savepoint");
+    }
+
+    /// Undo the savepoint's changes, reporting an error; dropping the
+    /// savepoint undoes them too.
+    public rollback(mut this) -> Result<(), SqliteError> {
+        this.finished = true;
+        return this.undo();
+    }
+
+    /// Open a savepoint inside this one.
+    public savepoint(mut &this) -> Result<Savepoint, SqliteError> {
+        return Savepoint::begin(this.connection);
+    }
+
+    private undo(&this) -> Result<(), SqliteError> {
+        this.connection.execute_batch("ROLLBACK TO cryo_sqlite_savepoint")?;
+        return this.connection.execute_batch("RELEASE cryo_sqlite_savepoint");
+    }
+}
+
+implement trait Deref for struct Savepoint {
+    type Target = Connection;
+
+    deref(&this) -> &Connection {
+        return &*this.connection;
+    }
+}
+
+implement trait Drop for struct Savepoint {
+    drop(mut &this) -> void {
+        if (!this.finished && !this.connection.is_autocommit()) {
+            const _: Result<(), SqliteError> = this.undo();
+        }
+    }
+}

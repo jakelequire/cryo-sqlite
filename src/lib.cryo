@@ -1,10 +1,58 @@
-///! The `.` library.  A program that depends on it imports
-///! `Main`, the namespace this file declares; every other file of
-///! the library declares a namespace below it (`Main::<name>`).
+///! `cryo-sqlite`: SQLite databases from Cryo.
+///!
+///! A `Connection` opens a database; `execute`, `query_row` and `prepare`
+///! run SQL on it, with parameters bound from Cryo values (`ToSql`) and
+///! columns read back as Cryo values (`FromSql`). Handles are released when
+///! their owners are dropped, transactions roll back unless committed, and
+///! every failure is a `SqliteError`.
+///!
+///! ```cryo
+///! import Sqlite::{ Connection, Row, SqliteError };
+///! import std::collections::str::{ Str };
+///!
+///! function age_of(name: Str) -> Result<i64, SqliteError> {
+///!     const db: Connection = Connection::open("people.db")?;
+///!     db.execute_batch("create table if not exists people(name text not null, age integer)")?;
+///!     const age: i64 = 36;
+///!     db.execute("insert into people(name, age) values (?1, ?2)", [&name, &age])?;
+///!     return db.query_row("select age from people where name = ?1", [&name],
+///!         (row: &Row) -> Result<i64, SqliteError> { return row.get::<i64>(0); });
+///! }
+///! ```
+///!
+///! The raw C interface is `Sqlite::ffi`, for what this library does not
+///! cover.
 
-namespace Main;
+namespace Sqlite;
 
-/// The sum of `a` and `b`.
-public function add(a: int, b: int) -> int {
-    return a + b;
+import std::collections::str::{ Str };
+
+import Sqlite::ffi;
+
+module ffi;
+module {
+    connection;
+    convert;
+    error;
+    statement;
+    transaction;
+    value;
+}
+
+export Sqlite::connection::{ Connection, OpenFlags };
+export Sqlite::convert::{ FromSql, ParameterSlot, ToSql };
+export Sqlite::error::{ ErrorCode, FromSqlError, SqliteError };
+export Sqlite::statement::{ ParameterIndex, Row, Rows, Statement };
+export Sqlite::transaction::{ Savepoint, Transaction, TransactionBehavior };
+export Sqlite::value::{ Value, ValueRef, ValueType };
+
+/// The version of the SQLite library linked in, as text: `"3.50.1"`.
+public function sqlite_version() -> Str {
+    return Str::new(ffi::sqlite3_libversion() as string);
+}
+
+/// The version of the SQLite library linked in, as a number:
+/// 3050001 for 3.50.1.
+public function sqlite_version_number() -> i32 {
+    return ffi::sqlite3_libversion_number();
 }

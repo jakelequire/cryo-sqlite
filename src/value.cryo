@@ -1,0 +1,114 @@
+///! SQLite's values. A column holds one of five storage classes, named by
+///! `ValueType`; `Value` owns such a value and `ValueRef` borrows one from a
+///! row without copying it.
+
+namespace Sqlite::value;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+import std::core::hash::{ Hash };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+
+/// A storage class: the kind of value a column holds in one row.
+public type enum ValueType with [Eq, Clone, Hash, Debug] {
+    /// SQL NULL.
+    Null;
+    /// A signed 64-bit integer.
+    Integer;
+    /// A 64-bit IEEE floating-point number.
+    Real;
+    /// UTF-8 text.
+    Text;
+    /// Bytes, stored as they were given.
+    Blob;
+}
+
+implement trait Display for enum ValueType {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const name: string = match (this) {
+            ValueType::Null => { "null" }
+            ValueType::Integer => { "integer" }
+            ValueType::Real => { "real" }
+            ValueType::Text => { "text" }
+            ValueType::Blob => { "blob" }
+        };
+        return f.write_str(name);
+    }
+}
+
+/// A value of any storage class, owned. Bound as a parameter it is stored as
+/// its class; read from a column it takes whatever class the column holds,
+/// so it reads every value there is.
+public type enum Value with [Eq, Clone, Debug] {
+    Null;
+    Integer(i64);
+    Real(f64);
+    Text(String);
+    Blob(Array<u8>);
+}
+
+implement enum Value {
+    /// This value's storage class.
+    public value_type(&this) -> ValueType {
+        return match (this) {
+            Value::Null => { ValueType::Null }
+            Value::Integer(_) => { ValueType::Integer }
+            Value::Real(_) => { ValueType::Real }
+            Value::Text(_) => { ValueType::Text }
+            Value::Blob(_) => { ValueType::Blob }
+        };
+    }
+
+    /// This value, borrowed.
+    public as_ref(&this) -> ValueRef {
+        return match (this) {
+            Value::Null => { ValueRef::Null }
+            Value::Integer(value) => { ValueRef::Integer(value) }
+            Value::Real(value) => { ValueRef::Real(value) }
+            Value::Text(text) => { ValueRef::Text(text.as_str()) }
+            Value::Blob(bytes) => { ValueRef::Blob(bytes.as_slice()) }
+        };
+    }
+}
+
+/// A value of any storage class, borrowed from the row it was read from. It
+/// is valid until the row's statement steps again or is reset; read it into
+/// an owned type (`Value`, `String`, `Array<u8>`) to keep it longer.
+public type enum ValueRef {
+    Null;
+    Integer(i64);
+    Real(f64);
+    Text(Str);
+    Blob(&Slice<u8>);
+}
+
+implement enum ValueRef {
+    /// This value's storage class.
+    public value_type(&this) -> ValueType {
+        return match (this) {
+            ValueRef::Null => { ValueType::Null }
+            ValueRef::Integer(_) => { ValueType::Integer }
+            ValueRef::Real(_) => { ValueType::Real }
+            ValueRef::Text(_) => { ValueType::Text }
+            ValueRef::Blob(_) => { ValueType::Blob }
+        };
+    }
+
+    /// This value, copied into an owned `Value`.
+    public to_owned(&this) -> Value {
+        return match (this) {
+            ValueRef::Null => { Value::Null }
+            ValueRef::Integer(value) => { Value::Integer(value) }
+            ValueRef::Real(value) => { Value::Real(value) }
+            ValueRef::Text(text) => { Value::Text(String::from_str(text)) }
+            ValueRef::Blob(bytes) => {
+                mut owned: Array<u8> = Array::with_capacity(bytes.length());
+                owned.append(bytes);
+                Value::Blob(owned)
+            }
+        };
+    }
+}

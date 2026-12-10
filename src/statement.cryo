@@ -1,0 +1,479 @@
+///! Prepared statements and the rows they return.
+///!
+///! A `Statement` is compiled SQL with parameters, made by
+///! `Connection.prepare` and run as many times as wanted, with new
+///! parameters each time. `query` runs it and returns `Rows`, read one `Row`
+///! at a time; `query_map` and `query_row` read every row, or the first,
+///! through a function.
+///!
+///! ```cryo
+///! import Sqlite::{ Connection, Row, SqliteError, Statement };
+///! import std::collections::array::{ Array };
+///! import std::collections::string::{ String };
+///!
+///! function names_older_than(db: &Connection, age: i64) -> Result<Array<String>, SqliteError> {
+///!     mut statement: Statement = db.prepare("select name from people where age > ?1 order by name")?;
+///!     return statement.query_map([&age], (row: &Row) -> Result<String, SqliteError> {
+///!         return row.get::<String>(0);
+///!     });
+///! }
+///! ```
+
+namespace Sqlite::statement;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+import std::alloc::allocator::{ GlobalAllocator };
+
+import Sqlite::ffi;
+import Sqlite::connection::{ Connection };
+import Sqlite::convert::{ FromSql, ParameterSlot, ToSql };
+import Sqlite::error::{ FromSqlError, SqliteError };
+import Sqlite::value::{ ValueRef };
+
+/// What names a statement's parameter: its position from 1 (an `i32`), or
+/// its name with its prefix (`":id"`, `"@id"`, `"$id"`, as a `Str`,
+/// `string` or `String`).
+public type trait ParameterIndex {
+    /// The parameter's position in `statement`, from 1.
+    parameter_position(&this, statement: &Statement) -> Result<i32, SqliteError>;
+}
+
+/// A compiled SQL statement. It is finalized when it is dropped, and it
+/// borrows the connection that prepared it, which must outlive it.
+public type struct Statement {
+    private handle: mut ffi::sqlite3_stmt*;
+    private connection: &Connection;
+
+    internal static new(handle: mut ffi::sqlite3_stmt*, connection: &Connection) -> Statement {
+        return Statement { handle: handle, connection: connection };
+    }
+
+    /// The connection that prepared this statement.
+    public connection(&this) -> &Connection {
+        return this.connection;
+    }
+
+    // ---- parameters ----------------------------------------------------
+
+    /// How many parameters the statement has: the largest position, when
+    /// positions are written out (`?3`).
+    public parameter_count(&this) -> i32 {
+        return ffi::sqlite3_bind_parameter_count(this.handle);
+    }
+
+    /// The position, from 1, of the parameter named `name` (with its
+    /// prefix: `":id"`), or `None` when the statement has none so named.
+    public parameter_position_of(&this, name: Str) -> Option<i32> {
+        mut terminated: String = String::with_null(name);
+        const position: i32 = ffi::sqlite3_bind_parameter_index(this.handle, terminated.as_pointer() as i8*);
+        if (position == 0) {
+            return Option::None;
+        }
+        return Option::Some(position);
+    }
+
+    /// The name of the parameter at `position` (from 1), with its prefix
+    /// (`":id"`, `"?2"`), or `None` for a bare `?` or a position out of range.
+    public parameter_name(&this, position: i32) -> Option<String> {
+        const name: i8* = ffi::sqlite3_bind_parameter_name(this.handle, position);
+        if (name == null) {
+            return Option::None;
+        }
+        return Option::Some(String::from_string(name as string));
+    }
+
+    /// Bind `value` to one parameter, by position or by name. It stays bound
+    /// until it is bound again or `clear_bindings` runs. Binding resets the
+    /// statement if it was part-way through running.
+    public bind<I, T>(mut &this, index: I, value: &T) -> Result<(), SqliteError>
+where I: ParameterIndex, T: ToSql
+    {
+        const position: i32 = index.parameter_position(this)?;
+        this.reset();
+        return value.bind_to(&ParameterSlot::new(this.handle, position));
+    }
+
+    /// Bind `parameters` in order, the first to position 1. There must be as
+    /// many as the statement has parameters. Binding resets the statement if
+    /// it was part-way through running.
+    public bind_all(mut &this, parameters: [virtual &ToSql]) -> Result<(), SqliteError> {
+        const expected: i32 = this.parameter_count();
+        const given: i32 = parameters.length() as i32;
+        if (expected != given) {
+            return Result::Err(SqliteError::ParameterCountMismatch(expected, given));
+        }
+        this.reset();
+        mut position: i32 = 1;
+        for (parameter in parameters) {
+            parameter.bind_to(&ParameterSlot::new(this.handle, position))?;
+            position = position + 1;
+        }
+        return Result::Ok(());
+    }
+
+    /// Set every parameter back to NULL.
+    public clear_bindings(mut &this) -> void {
+        this.reset();
+        ffi::sqlite3_clear_bindings(this.handle);
+    }
+
+    /// Put the statement back at its start, ready to run again, keeping its
+    /// bindings. Running or binding it resets it first, and so does dropping
+    /// the `Rows` of a query, so this is seldom needed.
+    public reset(mut &this) -> void {
+        ffi::sqlite3_reset(this.handle);
+    }
+
+    // ---- running -------------------------------------------------------
+
+    /// Run the statement with `parameters` for its effect, and return how
+    /// many rows it inserted, updated or deleted. A statement that returns
+    /// rows is refused (`ExecuteReturnedRows`); use `query`.
+    public execute(mut &this, parameters: [virtual &ToSql]) -> Result<i64, SqliteError> {
+        this.bind_all(parameters)?;
+        return this.execute_bound();
+    }
+
+    /// Run the statement for its effect with the parameters bound by `bind`,
+    /// as `execute` does.
+    public execute_bound(mut &this) -> Result<i64, SqliteError> {
+        this.reset();
+        const produced_row: boolean = this.step()?;
+        this.reset();
+        if (produced_row) {
+            return Result::Err(SqliteError::ExecuteReturnedRows);
+        }
+        return Result::Ok(ffi::sqlite3_changes64(ffi::sqlite3_db_handle(this.handle)));
+    }
+
+    /// Run an INSERT with `parameters` and return the rowid of the row it
+    /// inserted.
+    public insert(mut &this, parameters: [virtual &ToSql]) -> Result<i64, SqliteError> {
+        this.execute(parameters)?;
+        return Result::Ok(ffi::sqlite3_last_insert_rowid(ffi::sqlite3_db_handle(this.handle)));
+    }
+
+    /// Run the statement with `parameters` and return its rows, read one at
+    /// a time with `Rows.next`.
+    public query(mut &this, parameters: [virtual &ToSql]) -> Result<Rows, SqliteError> {
+        this.bind_all(parameters)?;
+        return Result::Ok(this.query_bound());
+    }
+
+    /// Run the statement with the parameters bound by `bind` and return its
+    /// rows, as `query` does.
+    public query_bound(mut &this) -> Rows {
+        this.reset();
+        return Rows::new(this);
+    }
+
+    /// Run the statement with `parameters` and read every row it returns
+    /// through `read`, stopping at the first error.
+    public query_map<T, F>(mut &this, parameters: [virtual &ToSql], read: F) -> Result<Array<T>, SqliteError>
+where F: (&Row) -> Result<T, SqliteError>
+    {
+        mut rows: Rows = this.query(parameters)?;
+        mut values: Array<T> = Array::new();
+        loop {
+            match (rows.next()?) {
+                Option::Some(row) => { values.push(read(&row)?); }
+                Option::None => { break; }
+            }
+        }
+        return Result::Ok(values);
+    }
+
+    /// Run the statement with `parameters` and read its first row through
+    /// `read`. A query that returns no row is `QueryReturnedNoRows`; rows
+    /// after the first are not read.
+    public query_row<T, F>(mut &this, parameters: [virtual &ToSql], read: F) -> Result<T, SqliteError>
+where F: (&Row) -> Result<T, SqliteError>
+    {
+        mut rows: Rows = this.query(parameters)?;
+        return match (rows.next()?) {
+            Option::Some(row) => { read(&row) }
+            Option::None => { Result::Err(SqliteError::QueryReturnedNoRows) }
+        };
+    }
+
+    /// Whether running the statement with `parameters` returns any row.
+    public exists(mut &this, parameters: [virtual &ToSql]) -> Result<boolean, SqliteError> {
+        mut rows: Rows = this.query(parameters)?;
+        const row: Option<Row> = rows.next()?;
+        return Result::Ok(row.is_some());
+    }
+
+    // Step once: `true` when a row is ready, `false` when the statement is
+    // done.
+    internal step(mut &this) -> Result<boolean, SqliteError> {
+        const code: i32 = ffi::sqlite3_step(this.handle);
+        if (code == ffi::SQLITE_ROW) {
+            return Result::Ok(true);
+        }
+        if (code == ffi::SQLITE_DONE) {
+            return Result::Ok(false);
+        }
+        return Result::Err(SqliteError::from_connection(ffi::sqlite3_db_handle(this.handle), code));
+    }
+
+    // ---- columns -------------------------------------------------------
+
+    /// How many columns the statement's result has; 0 for a statement that
+    /// returns no rows.
+    public column_count(&this) -> i32 {
+        return ffi::sqlite3_column_count(this.handle);
+    }
+
+    /// The name of the result column at `position` (from 0): its `AS` name,
+    /// or one SQLite chooses.
+    public column_name(&this, position: i32) -> Result<String, SqliteError> {
+        if (position < 0 || position >= this.column_count()) {
+            return Result::Err(SqliteError::InvalidColumnIndex(position));
+        }
+        const name: i8* = ffi::sqlite3_column_name(this.handle, position);
+        if (name == null) {
+            return Result::Err(SqliteError::from_code(ffi::SQLITE_NOMEM));
+        }
+        return Result::Ok(String::from_string(name as string));
+    }
+
+    /// Every result column's name, in order.
+    public column_names(&this) -> Result<Array<String>, SqliteError> {
+        mut names: Array<String> = Array::new();
+        for (position in 0..this.column_count()) {
+            names.push(this.column_name(position)?);
+        }
+        return Result::Ok(names);
+    }
+
+    /// The position (from 0) of the result column named `name`, compared
+    /// ignoring ASCII case.
+    public column_position_of(&this, name: Str) -> Result<i32, SqliteError> {
+        for (position in 0..this.column_count()) {
+            const candidate: i8* = ffi::sqlite3_column_name(this.handle, position);
+            if (candidate != null && Str::new(candidate as string).equals_case_insensitive(name)) {
+                return Result::Ok(position);
+            }
+        }
+        return Result::Err(SqliteError::InvalidColumnName(String::from_str(name)));
+    }
+
+    /// The type a result column was declared with in its table (`"INTEGER"`,
+    /// `"VARCHAR(20)"`), or `None` for a column that is an expression.
+    public column_declared_type(&this, position: i32) -> Result<Option<String>, SqliteError> {
+        if (position < 0 || position >= this.column_count()) {
+            return Result::Err(SqliteError::InvalidColumnIndex(position));
+        }
+        const declared: i8* = ffi::sqlite3_column_decltype(this.handle, position);
+        if (declared == null) {
+            return Result::Ok(Option::None);
+        }
+        return Result::Ok(Option::Some(String::from_string(declared as string)));
+    }
+
+    // ---- about the statement -------------------------------------------
+
+    /// The SQL text the statement was prepared from.
+    public sql(&this) -> String {
+        return String::from_string(ffi::sqlite3_sql(this.handle) as string);
+    }
+
+    /// The SQL text with the bound parameters written in, as SQLite would
+    /// show it in a trace, or `None` when SQLite could not allocate it.
+    public expanded_sql(&this) -> Option<String> {
+        const expanded: mut i8* = ffi::sqlite3_expanded_sql(this.handle);
+        if (expanded == null) {
+            return Option::None;
+        }
+        const text: String = String::from_string(expanded as string);
+        ffi::sqlite3_free(expanded as mut void*);
+        return Option::Some(text);
+    }
+
+    /// Whether the statement leaves the database unchanged when it runs.
+    public is_readonly(&this) -> boolean {
+        return ffi::sqlite3_stmt_readonly(this.handle) != 0;
+    }
+
+    // The value in column `position` of the current row.
+    internal value_at(&this, position: i32) -> Result<ValueRef, SqliteError> {
+        if (position < 0 || position >= ffi::sqlite3_data_count(this.handle)) {
+            return Result::Err(SqliteError::InvalidColumnIndex(position));
+        }
+        const kind: i32 = ffi::sqlite3_column_type(this.handle, position);
+        if (kind == ffi::SQLITE_NULL) {
+            return Result::Ok(ValueRef::Null);
+        }
+        if (kind == ffi::SQLITE_INTEGER) {
+            return Result::Ok(ValueRef::Integer(ffi::sqlite3_column_int64(this.handle, position)));
+        }
+        if (kind == ffi::SQLITE_FLOAT) {
+            return Result::Ok(ValueRef::Real(ffi::sqlite3_column_double(this.handle, position)));
+        }
+        if (kind == ffi::SQLITE_TEXT) {
+            // Read the text before its length: the length is of the form
+            // last read.
+            const text: u8* = ffi::sqlite3_column_text(this.handle, position);
+            const length: i64 = ffi::sqlite3_column_bytes(this.handle, position) as i64;
+            if (text == null) {
+                return Result::Err(SqliteError::from_connection(ffi::sqlite3_db_handle(this.handle), ffi::SQLITE_NOMEM));
+            }
+            return match (Str::from_utf8(Slice::from_raw(text, length))) {
+                Result::Ok(valid) => { Result::Ok(ValueRef::Text(valid)) }
+                Result::Err(_) => { Result::Err(SqliteError::ColumnConversion(position, FromSqlError::InvalidUtf8)) }
+            };
+        }
+        const bytes: void* = ffi::sqlite3_column_blob(this.handle, position);
+        const length: i64 = ffi::sqlite3_column_bytes(this.handle, position) as i64;
+        if (bytes == null) {
+            // An empty blob reads as a null pointer.
+            return Result::Ok(ValueRef::Blob(Slice::from_raw(null as u8*, 0)));
+        }
+        return Result::Ok(ValueRef::Blob(Slice::from_raw(bytes as u8*, length)));
+    }
+}
+
+implement trait Drop for struct Statement {
+    drop(mut &this) -> void {
+        ffi::sqlite3_finalize(this.handle);
+    }
+}
+
+/// The rows a query returns, read one at a time. Dropping it resets the
+/// statement, so the locks a partly-read query holds are released.
+public type struct Rows {
+    private statement: mut &Statement;
+    private finished: boolean;
+
+    internal static new(statement: mut &Statement) -> Rows {
+        return Rows { statement: statement, finished: false };
+    }
+
+    /// The next row, or `None` when there are no more. A row is valid until
+    /// `next` is called again.
+    public next(mut &this) -> Result<Option<Row>, SqliteError> {
+        if (this.finished) {
+            return Result::Ok(Option::None);
+        }
+        match (this.statement.step()) {
+            Result::Ok(has_row) => {
+                if (!has_row) {
+                    this.finished = true;
+                    this.statement.reset();
+                    return Result::Ok(Option::None);
+                }
+            }
+            Result::Err(error) => {
+                this.finished = true;
+                this.statement.reset();
+                return Result::Err(error);
+            }
+        }
+        return Result::Ok(Option::Some(Row::new(this.statement)));
+    }
+}
+
+implement trait Drop for struct Rows {
+    drop(mut &this) -> void {
+        this.statement.reset();
+    }
+}
+
+/// One row of a query's result. A column is named by its position from 0
+/// (an `i32`) or by its name (a `Str` or `string`), compared ignoring ASCII
+/// case; the type it is read as is written on the call when nothing else
+/// says it: `row.get::<i64>(0)`, `row.get::<String>("name")`.
+public type struct Row {
+    private statement: &Statement;
+
+    internal static new(statement: &Statement) -> Row {
+        return Row { statement: statement };
+    }
+
+    /// The value of the column at `position`, read as `T`.
+    public get<T>(&this, position: i32) -> Result<T, SqliteError>
+where T: FromSql
+    {
+        return match (T::from_sql(this.get_ref(position)?)) {
+            Result::Ok(read) => { Result::Ok(read) }
+            Result::Err(reason) => { Result::Err(SqliteError::ColumnConversion(position, reason)) }
+        };
+    }
+
+    /// The value of the column named `name`, read as `T`.
+    public get<T>(&this, name: Str) -> Result<T, SqliteError>
+where T: FromSql
+    {
+        return this.get::<T>(this.statement.column_position_of(name)?);
+    }
+
+    /// The value of the column named `name`, read as `T`.
+    public get<T>(&this, name: string) -> Result<T, SqliteError>
+where T: FromSql
+    {
+        return this.get::<T>(this.statement.column_position_of(Str::new(name))?);
+    }
+
+    /// The value of the column at `position`, borrowed: valid until the
+    /// rows move on.
+    public get_ref(&this, position: i32) -> Result<ValueRef, SqliteError> {
+        return this.statement.value_at(position);
+    }
+
+    /// The value of the column named `name`, borrowed: valid until the rows
+    /// move on.
+    public get_ref(&this, name: Str) -> Result<ValueRef, SqliteError> {
+        return this.statement.value_at(this.statement.column_position_of(name)?);
+    }
+
+    /// The value of the column named `name`, borrowed: valid until the rows
+    /// move on.
+    public get_ref(&this, name: string) -> Result<ValueRef, SqliteError> {
+        return this.statement.value_at(this.statement.column_position_of(Str::new(name))?);
+    }
+
+    /// How many columns the row has.
+    public column_count(&this) -> i32 {
+        return this.statement.column_count();
+    }
+
+    /// The statement this row was read from.
+    public statement(&this) -> &Statement {
+        return this.statement;
+    }
+}
+
+// ---- parameter indexes -------------------------------------------------
+
+implement trait ParameterIndex for i32 {
+    parameter_position(&this, statement: &Statement) -> Result<i32, SqliteError> {
+        if (*this < 1 || *this > statement.parameter_count()) {
+            return Result::Err(SqliteError::InvalidParameterIndex(*this));
+        }
+        return Result::Ok(*this);
+    }
+}
+
+implement trait ParameterIndex for Str {
+    parameter_position(&this, statement: &Statement) -> Result<i32, SqliteError> {
+        return match (statement.parameter_position_of(*this)) {
+            Option::Some(position) => { Result::Ok(position) }
+            Option::None => { Result::Err(SqliteError::InvalidParameterName(String::from_str(*this))) }
+        };
+    }
+}
+
+implement trait ParameterIndex for string {
+    parameter_position(&this, statement: &Statement) -> Result<i32, SqliteError> {
+        return Str::new(*this).parameter_position(statement);
+    }
+}
+
+implement trait ParameterIndex for struct String<GlobalAllocator> {
+    parameter_position(&this, statement: &Statement) -> Result<i32, SqliteError> {
+        return this.as_str().parameter_position(statement);
+    }
+}

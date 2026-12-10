@@ -1,0 +1,278 @@
+///! What can go wrong: `SqliteError`, the error every fallible call of this
+///! library returns, and `ErrorCode`, the kind of failure SQLite itself
+///! reported.
+///!
+///! ```cryo
+///! import Sqlite::{ Connection, ErrorCode, SqliteError };
+///! import std::collections::str::{ Str };
+///!
+///! // Add a user; `false` when the name is taken.
+///! function add_user(db: &Connection, name: Str) -> Result<boolean, SqliteError> {
+///!     match (db.execute("insert into users(name) values (?1)", [&name])) {
+///!         Result::Ok(_) => { return Result::Ok(true); }
+///!         Result::Err(error) => {
+///!             if (error.code() == Option::Some(ErrorCode::ConstraintViolation)) {
+///!                 return Result::Ok(false);
+///!             }
+///!             return Result::Err(error);
+///!         }
+///!     }
+///! }
+///! ```
+
+namespace Sqlite::error;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::core::hash::{ Hash };
+import std::fmt::error::{ FormatError };
+import std::core::error::{ Error };
+
+import Sqlite::ffi;
+import Sqlite::value::{ ValueType };
+
+/// The kind of failure SQLite reported: its primary result code, named.
+/// The extended code, which says more (which constraint, which I/O call),
+/// is kept beside it in `SqliteError::Failure`.
+public type enum ErrorCode with [Eq, Clone, Hash, Debug] {
+    /// SQLITE_ERROR: a generic error, most often a mistake in the SQL.
+    SqlError;
+    /// SQLITE_INTERNAL: SQLite found a fault in itself.
+    InternalMalfunction;
+    /// SQLITE_PERM: the file's permissions do not allow the access asked for.
+    PermissionDenied;
+    /// SQLITE_ABORT: an operation was aborted, as by a rollback.
+    OperationAborted;
+    /// SQLITE_BUSY: another connection holds a lock this one needs.
+    DatabaseBusy;
+    /// SQLITE_LOCKED: a lock is held inside this connection (or a shared cache).
+    DatabaseLocked;
+    /// SQLITE_NOMEM: an allocation failed.
+    OutOfMemory;
+    /// SQLITE_READONLY: a write was asked of a read-only database.
+    ReadOnly;
+    /// SQLITE_INTERRUPT: the operation was interrupted.
+    OperationInterrupted;
+    /// SQLITE_IOERR: the operating system reported an I/O error.
+    SystemIoFailure;
+    /// SQLITE_CORRUPT: the database file is malformed.
+    DatabaseCorrupt;
+    /// SQLITE_NOTFOUND: an unknown opcode or file control.
+    NotFound;
+    /// SQLITE_FULL: the disk is full.
+    DiskFull;
+    /// SQLITE_CANTOPEN: the database file could not be opened.
+    CannotOpen;
+    /// SQLITE_PROTOCOL: the file-locking protocol failed.
+    FileLockingProtocolFailed;
+    /// SQLITE_SCHEMA: the schema changed under a statement.
+    SchemaChanged;
+    /// SQLITE_TOOBIG: a string or blob is longer than SQLite allows.
+    TooBig;
+    /// SQLITE_CONSTRAINT: a UNIQUE, NOT NULL, CHECK, FOREIGN KEY or other
+    /// constraint refused the change.
+    ConstraintViolation;
+    /// SQLITE_MISMATCH: a value of the wrong type, such as a non-integer rowid.
+    TypeMismatch;
+    /// SQLITE_MISUSE: the C interface was called out of order.
+    ApiMisuse;
+    /// SQLITE_NOLFS: the platform has no large-file support.
+    NoLargeFileSupport;
+    /// SQLITE_AUTH: an authorizer refused the statement.
+    AuthorizationDenied;
+    /// SQLITE_RANGE: a parameter index is out of range.
+    ParameterOutOfRange;
+    /// SQLITE_NOTADB: the file is not a database.
+    NotADatabase;
+    /// A primary code this library does not name.
+    Unknown;
+}
+
+implement enum ErrorCode {
+    /// The kind of a SQLite result code, primary or extended.
+    public static from_result_code(code: i32) -> ErrorCode {
+        const primary: i32 = code & 255;
+        if (primary == ffi::SQLITE_ERROR) { return ErrorCode::SqlError; }
+        if (primary == ffi::SQLITE_INTERNAL) { return ErrorCode::InternalMalfunction; }
+        if (primary == ffi::SQLITE_PERM) { return ErrorCode::PermissionDenied; }
+        if (primary == ffi::SQLITE_ABORT) { return ErrorCode::OperationAborted; }
+        if (primary == ffi::SQLITE_BUSY) { return ErrorCode::DatabaseBusy; }
+        if (primary == ffi::SQLITE_LOCKED) { return ErrorCode::DatabaseLocked; }
+        if (primary == ffi::SQLITE_NOMEM) { return ErrorCode::OutOfMemory; }
+        if (primary == ffi::SQLITE_READONLY) { return ErrorCode::ReadOnly; }
+        if (primary == ffi::SQLITE_INTERRUPT) { return ErrorCode::OperationInterrupted; }
+        if (primary == ffi::SQLITE_IOERR) { return ErrorCode::SystemIoFailure; }
+        if (primary == ffi::SQLITE_CORRUPT) { return ErrorCode::DatabaseCorrupt; }
+        if (primary == ffi::SQLITE_NOTFOUND) { return ErrorCode::NotFound; }
+        if (primary == ffi::SQLITE_FULL) { return ErrorCode::DiskFull; }
+        if (primary == ffi::SQLITE_CANTOPEN) { return ErrorCode::CannotOpen; }
+        if (primary == ffi::SQLITE_PROTOCOL) { return ErrorCode::FileLockingProtocolFailed; }
+        if (primary == ffi::SQLITE_SCHEMA) { return ErrorCode::SchemaChanged; }
+        if (primary == ffi::SQLITE_TOOBIG) { return ErrorCode::TooBig; }
+        if (primary == ffi::SQLITE_CONSTRAINT) { return ErrorCode::ConstraintViolation; }
+        if (primary == ffi::SQLITE_MISMATCH) { return ErrorCode::TypeMismatch; }
+        if (primary == ffi::SQLITE_MISUSE) { return ErrorCode::ApiMisuse; }
+        if (primary == ffi::SQLITE_NOLFS) { return ErrorCode::NoLargeFileSupport; }
+        if (primary == ffi::SQLITE_AUTH) { return ErrorCode::AuthorizationDenied; }
+        if (primary == ffi::SQLITE_RANGE) { return ErrorCode::ParameterOutOfRange; }
+        if (primary == ffi::SQLITE_NOTADB) { return ErrorCode::NotADatabase; }
+        return ErrorCode::Unknown;
+    }
+}
+
+implement trait Display for enum ErrorCode {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const name: string = match (this) {
+            ErrorCode::SqlError => { "SQL error" }
+            ErrorCode::InternalMalfunction => { "internal malfunction" }
+            ErrorCode::PermissionDenied => { "permission denied" }
+            ErrorCode::OperationAborted => { "operation aborted" }
+            ErrorCode::DatabaseBusy => { "database busy" }
+            ErrorCode::DatabaseLocked => { "database locked" }
+            ErrorCode::OutOfMemory => { "out of memory" }
+            ErrorCode::ReadOnly => { "read-only database" }
+            ErrorCode::OperationInterrupted => { "operation interrupted" }
+            ErrorCode::SystemIoFailure => { "disk I/O error" }
+            ErrorCode::DatabaseCorrupt => { "database corrupt" }
+            ErrorCode::NotFound => { "not found" }
+            ErrorCode::DiskFull => { "disk full" }
+            ErrorCode::CannotOpen => { "cannot open database file" }
+            ErrorCode::FileLockingProtocolFailed => { "file locking protocol failed" }
+            ErrorCode::SchemaChanged => { "schema changed" }
+            ErrorCode::TooBig => { "string or blob too big" }
+            ErrorCode::ConstraintViolation => { "constraint violation" }
+            ErrorCode::TypeMismatch => { "datatype mismatch" }
+            ErrorCode::ApiMisuse => { "API misuse" }
+            ErrorCode::NoLargeFileSupport => { "no large file support" }
+            ErrorCode::AuthorizationDenied => { "authorization denied" }
+            ErrorCode::ParameterOutOfRange => { "parameter out of range" }
+            ErrorCode::NotADatabase => { "file is not a database" }
+            ErrorCode::Unknown => { "unknown error" }
+        };
+        return f.write_str(name);
+    }
+}
+
+/// Why a stored value could not be read as the type asked for.
+public type enum FromSqlError with [Eq, Clone, Debug] {
+    /// The value's storage class is not one the type is read from: a text
+    /// read as an integer, a null read as a type that is not an `Option`.
+    InvalidType(ValueType);
+    /// An integer does not fit the type asked for: 300 read as a `u8`.
+    OutOfRange(i64);
+    /// A text value is not valid UTF-8.
+    InvalidUtf8;
+}
+
+implement trait Display for enum FromSqlError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            FromSqlError::InvalidType(found) => { f.write(f"cannot read a {found} value as this type") }
+            FromSqlError::OutOfRange(value) => { f.write(f"integer {value} is out of the type's range") }
+            FromSqlError::InvalidUtf8 => { f.write_str("text is not valid UTF-8") }
+        };
+    }
+}
+
+implement trait Error for enum FromSqlError { }
+
+/// The error of every fallible call in this library.
+public type enum SqliteError with [Eq, Clone, Debug] {
+    /// SQLite returned a failure: its kind, the extended result code
+    /// (`ffi::SQLITE_CONSTRAINT_UNIQUE` and its kin) and SQLite's message.
+    Failure(ErrorCode, i32, String);
+    /// A database path holds a NUL byte, which SQLite cannot be given.
+    InvalidPath(String);
+    /// A parameter index is 0, or past the statement's last parameter.
+    InvalidParameterIndex(i32);
+    /// The statement has no parameter of this name (`:name`, `@name`, `$name`).
+    InvalidParameterName(String);
+    /// The statement has a different number of parameters than were given:
+    /// the number it has, then the number given.
+    ParameterCountMismatch(i32, i32);
+    /// A column index is negative, or past the result's last column.
+    InvalidColumnIndex(i32);
+    /// The result has no column of this name.
+    InvalidColumnName(String);
+    /// The value in a column could not be read as the type asked for: the
+    /// column's index and why.
+    ColumnConversion(i32, FromSqlError);
+    /// An unsigned integer is too large to be stored: SQLite's integers are
+    /// signed 64-bit.
+    IntegerTooLarge(u64);
+    /// A query that should have produced a row produced none.
+    QueryReturnedNoRows;
+    /// A statement run for its effect produced rows; use a query instead.
+    ExecuteReturnedRows;
+    /// The SQL text holds more than one statement where one was expected;
+    /// `Connection.execute_batch` runs several.
+    MultipleStatements;
+    /// The SQL text holds no statement at all.
+    EmptyStatement;
+}
+
+implement enum SqliteError {
+    /// The error SQLite reports on `db` for the result code `code`, with
+    /// its message.
+    public static from_connection(db: mut ffi::sqlite3*, code: i32) -> SqliteError {
+        if (db == null) {
+            return SqliteError::from_code(code);
+        }
+        const extended: i32 = ffi::sqlite3_extended_errcode(db);
+        const message: String = String::from_str(Str::new(ffi::sqlite3_errmsg(db) as string));
+        // The connection's last error is the one this call met unless the
+        // call failed before touching it, as a misuse does.
+        if ((extended & 255) != (code & 255)) {
+            return SqliteError::from_code(code);
+        }
+        return SqliteError::Failure(ErrorCode::from_result_code(code), extended, message);
+    }
+
+    /// The error for the result code `code`, with SQLite's generic text
+    /// for it as the message.
+    public static from_code(code: i32) -> SqliteError {
+        const message: String = String::from_str(Str::new(ffi::sqlite3_errstr(code) as string));
+        return SqliteError::Failure(ErrorCode::from_result_code(code), code, message);
+    }
+
+    /// The kind of failure SQLite reported, or `None` when the error is
+    /// this library's own (a bad column name, a missing row).
+    public code(&this) -> Option<ErrorCode> {
+        return match (this) {
+            SqliteError::Failure(code, _, _) => { Option::Some(code) }
+            _ => { Option::None }
+        };
+    }
+
+    /// SQLite's extended result code, or `None` when the error is this
+    /// library's own.
+    public extended_code(&this) -> Option<i32> {
+        return match (this) {
+            SqliteError::Failure(_, extended, _) => { Option::Some(extended) }
+            _ => { Option::None }
+        };
+    }
+}
+
+implement trait Display for enum SqliteError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            SqliteError::Failure(code, extended, message) => { f.write(f"{message} ({code}, code {extended})") }
+            SqliteError::InvalidPath(path) => { f.write(f"database path `{path}` holds a NUL byte") }
+            SqliteError::InvalidParameterIndex(index) => { f.write(f"no parameter at index {index}") }
+            SqliteError::InvalidParameterName(name) => { f.write(f"no parameter named `{name}`") }
+            SqliteError::ParameterCountMismatch(expected, given) => { f.write(f"the statement has {expected} parameters, and {given} were given") }
+            SqliteError::InvalidColumnIndex(index) => { f.write(f"no column at index {index}") }
+            SqliteError::InvalidColumnName(name) => { f.write(f"no column named `{name}`") }
+            SqliteError::ColumnConversion(index, reason) => { f.write(f"column {index}: {reason}") }
+            SqliteError::IntegerTooLarge(value) => { f.write(f"integer {value} is larger than SQLite can store") }
+            SqliteError::QueryReturnedNoRows => { f.write_str("the query returned no rows") }
+            SqliteError::ExecuteReturnedRows => { f.write_str("the statement returned rows; run it as a query") }
+            SqliteError::MultipleStatements => { f.write_str("the SQL holds more than one statement") }
+            SqliteError::EmptyStatement => { f.write_str("the SQL holds no statement") }
+        };
+    }
+}
+
+implement trait Error for enum SqliteError { }
