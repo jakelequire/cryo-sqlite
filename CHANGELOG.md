@@ -23,5 +23,6 @@ The first release.
   rolled back when dropped unless committed.
 - `SqliteError`, with SQLite's result code as an `ErrorCode`, its extended
   code and its message.
-- `Sqlite::ffi`: the complete raw binding of SQLite 3.50.1.
-- Windows links the shipped SQLite 3.50.1; Linux links the system's.
+- `Sqlite::ffi`: the complete raw binding of SQLite 3.55.0.
+- SQLite 3.55.0 ships built in, with FTS5, R*Tree and the math functions, as
+  a static archive for Windows and for Linux (x86-64); nothing to install.

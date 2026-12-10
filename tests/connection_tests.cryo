@@ -17,7 +17,7 @@ function count_rows(db: &Connection, table_sql: Str) -> i64 {
 ![test]
 function reports_the_linked_version() -> Result<(), TestError> {
     expect_true(Sqlite::sqlite_version().starts_with("3."), "version starts with 3.")?;
-    return expect_true(Sqlite::sqlite_version_number() >= 3050000, "at least 3.50");
+    return expect_true(Sqlite::sqlite_version_number() >= 3055000, "at least 3.55");
 }
 
 ![test]
@@ -181,4 +181,16 @@ function a_second_writer_sees_the_database_busy() -> Result<(), TestError> {
     expect_true(refused.unwrap_err().code() == Option::Some(ErrorCode::DatabaseBusy), "busy")?;
     first.execute_batch("commit").unwrap();
     return expect_true(second.execute_batch("begin immediate; commit").is_ok(), "free once committed");
+}
+
+![test]
+function the_shipped_library_has_its_extensions() -> Result<(), TestError> {
+    const db: Connection = Connection::open_in_memory().unwrap();
+    // Full-text search, R*Tree and the math functions are compiled into the
+    // archives this library ships (native/build-sqlite.sh).
+    db.execute_batch("create virtual table notes using fts5(body); insert into notes values ('frozen lake');").unwrap();
+    const hits: i64 = count_rows(&db, "select count(*) from notes where notes match 'lake'");
+    expect_equal(hits, 1 as i64)?;
+    db.execute_batch("create virtual table boxes using rtree(id, min_x, max_x)").unwrap();
+    return expect_equal(count_rows(&db, "select cast(sqrt(16) as integer)"), 4 as i64);
 }

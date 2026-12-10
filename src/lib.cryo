@@ -46,13 +46,13 @@ export Sqlite::statement::{ ParameterIndex, Row, Rows, Statement };
 export Sqlite::transaction::{ Savepoint, Transaction, TransactionBehavior };
 export Sqlite::value::{ Value, ValueRef, ValueType };
 
-/// The version of the SQLite library linked in, as text: `"3.50.1"`.
+/// The version of the SQLite library linked in, as text: `"3.55.0"`.
 public function sqlite_version() -> Str {
     return Str::new(ffi::sqlite3_libversion() as string);
 }
 
 /// The version of the SQLite library linked in, as a number:
-/// 3050001 for 3.50.1.
+/// 3055000 for 3.55.0.
 public function sqlite_version_number() -> i32 {
     return ffi::sqlite3_libversion_number();
 }

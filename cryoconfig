@@ -13,6 +13,7 @@ version = "0.1.0"
 static = ["native/windows/libsqlite3.a"]
 
 [link.unix]
-system = ["sqlite3"]
+static = ["native/linux/libsqlite3.a"]
+system = ["m", "pthread", "dl"]
 
 [dependencies]

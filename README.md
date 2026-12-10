@@ -47,10 +47,19 @@ import Sqlite::{ Connection, Row, SqliteError, Statement, Transaction };
 
 ### The SQLite library it links
 
-| Platform | What is linked |
+SQLite 3.55.0 is built into the library: a static archive for each platform
+ships in `native/`, the same version with the same options (full-text search,
+R*Tree, the SQL math functions), so there is nothing to install and every
+platform runs the same SQL. `native/README.md` says how the archives are
+built.
+
+| Platform | Archive |
 | --- | --- |
-| Windows (x86-64, mingw) | `native/windows/libsqlite3.a`, SQLite 3.50.1, shipped in this repository: nothing to install. |
-| Linux (x86-64) | The system's `libsqlite3` (`-lsqlite3`): install the development package, `libsqlite3-dev` on Debian and Ubuntu, `sqlite-devel` on Fedora. SQLite 3.37 or later. |
+| Windows, x86-64 (`x86_64-pc-windows-gnu`) | `native/windows/libsqlite3.a` |
+| Linux, x86-64 (`x86_64-pc-linux-gnu`) | `native/linux/libsqlite3.a` |
+
+The library needs a Cryo compiler from the 1.0 line built from commit
+`e74210e8` or later (`cryo version` prints the commit after the `+`).
 
 `Sqlite::sqlite_version()` says which version a program is running with.
 
@@ -216,4 +225,4 @@ from and how to update them to a new SQLite release.
 
 ## License
 
-SQLite itself is in the public domain.
+MIT; see `LICENSE`. The SQLite library built into `native/` is in the public domain.

@@ -1,19 +1,36 @@
 # The native SQLite library
 
 Cryo builds link native code as prebuilt archives or system libraries; they
-do not compile C. So this library ships what it links on Windows, and names
-the system library on Linux (`cryoconfig`, `[link.windows]` and
-`[link.unix]`).
+do not compile C. So this library ships SQLite already built, the same
+version with the same options on every platform, and `cryoconfig` links it
+(`[link.windows]` and `[link.unix]`).
 
 | File | What it is |
 | --- | --- |
-| `include/sqlite3.h` | The SQLite 3.50.1 header the bindings were generated from. |
-| `windows/libsqlite3.a` | SQLite 3.50.1 as a static archive for `x86_64-pc-windows-gnu`, from the MSYS2 package `mingw-w64-x86_64-sqlite3` 3.50.1-1. |
+| `include/sqlite3.h` | The header of the shipped SQLite, which `src/ffi.cryo` is generated from. |
+| `windows/libsqlite3.a` | The static archive for `x86_64-pc-windows-gnu`, built with MinGW-w64 gcc. |
+| `linux/libsqlite3.a` | The static archive for `x86_64-pc-linux-gnu`, built with gcc (position-independent). |
+| `build-sqlite.sh` | The script that builds both archives from SQLite's amalgamation. |
 
-## Regenerating `src/ffi.cryo`
+The shipped version is **SQLite 3.55.0**, from `sqlite-amalgamation-3550000.zip`
+(SHA3-256 `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214`,
+as published on https://www.sqlite.org/download.html). It is built with
+full-text search (FTS5), R*Tree indexes, the SQL math functions and column
+metadata; `build-sqlite.sh` lists the options.
 
-1. Put the new `sqlite3.h` in `native/include/`.
-2. In an empty directory, write a `cryo-vendor.json`:
+## Moving to a new SQLite release
+
+1. Download the new `sqlite-amalgamation-NNNNNNN.zip` from
+   https://www.sqlite.org/download.html, check its SHA3-256 against the one
+   published there, and unpack it.
+2. Build both archives (this also copies the new `sqlite3.h` into `include/`):
+
+   ```
+   native/build-sqlite.sh <unpacked directory> windows    # MSYS2 MinGW x64 shell
+   native/build-sqlite.sh <unpacked directory> linux      # on Linux, or WSL
+   ```
+
+3. Regenerate the bindings. In an empty directory write a `cryo-vendor.json`:
 
    ```json
    {
@@ -24,22 +41,16 @@ the system library on Linux (`cryoconfig`, `[link.windows]` and
    }
    ```
 
-   and run `cryo vendor <that directory>`. `cryo help vendor` says where it
-   writes the generated `Sqlite3.cryo`.
-3. Replace everything in `src/ffi.cryo` from its `namespace` line down with
-   the generated file from its `namespace` line down, and change that line to
-   `namespace Sqlite::ffi;`.
+   and run `cryo vendor <that directory>`; it prints where it wrote
+   `Sqlite3.cryo`. Replace everything in `src/ffi.cryo` from its `namespace`
+   line down with the generated file from its `namespace` line down, and
+   change that line to `namespace Sqlite::ffi;`.
 4. Make the one hand edit: in `sqlite3_module`, the field `xFindFunction`'s
-   fourth parameter is generated as a pointer to a function pointer, which
-   does not parse; it is written `mut void*`.
-5. Update the version in this file, in `src/ffi.cryo`'s header and in the
-   README, and run `cryo test`.
+   fourth parameter is generated as a pointer to a function pointer in a form
+   that does not parse; write it `mut void*`.
+5. Update the version and hash in this file, the version in `src/ffi.cryo`'s
+   header, the README and the changelog, and run `cryo test` on both
+   platforms.
 
-`SQLITE_STATIC` and `SQLITE_TRANSIENT` are cast macros, which are not
-generated; `ParameterSlot` writes `SQLITE_TRANSIENT` itself.
-
-## Updating the Windows archive
-
-Build the SQLite amalgamation of the same version as the header with the
-mingw-w64 toolchain, or take `lib/libsqlite3.a` from the matching MSYS2
-`mingw-w64-x86_64-sqlite3` package, and replace `windows/libsqlite3.a`.
+`SQLITE_STATIC` and `SQLITE_TRANSIENT` are cast macros, which binding
+generation skips; `ParameterSlot` writes `SQLITE_TRANSIENT` itself.
