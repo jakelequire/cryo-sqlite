@@ -17,3 +17,11 @@ static = ["native/linux/libsqlite3.a"]
 system = ["m", "pthread", "dl"]
 
 [dependencies]
+
+[package]
+description = "SQLite databases from Cryo: a safe, typed layer over the SQLite C library."
+keywords = ["sqlite", "sql", "database"]
+categories = ["databases", "ffi"]
+license = "MIT"
+repository = "https://github.com/jakelequire/cryo-sqlite"
+cryo = ">=1.0.0"
